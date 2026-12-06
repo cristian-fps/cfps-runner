@@ -324,17 +324,24 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        items.reserve(n);
         let mut any_zero = false;
+        let mut ordered_disjoint = true;
         for i in 0..n {
             let (to, at, len) = get(i);
-            if len == 0 {
-                any_zero = true;
+            let end = at.saturating_add(len);
+            any_zero |= len == 0;
+            if ordered_disjoint && let Some(&(prev_to, _, prev_end, _)) = items.last() {
+                ordered_disjoint = prev_to < to || (prev_to == to && prev_end <= at);
             }
-            items.push((to, at, at.saturating_add(len), i as u32));
+            items.push((to, at, end, i as u32));
         }
+        // Ordered, disjoint uploads can go in the original order in one run.
+        // Empty ranges still use the general path, which can remove them.
+        if ordered_disjoint && !any_zero {
+            return vec![(0..n).collect()];
+        }
+
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
         items.sort_unstable_by_key(|&(to, at, _, _)| (to, at));
