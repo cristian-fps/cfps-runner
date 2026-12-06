@@ -234,13 +234,21 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    let _ = try_save_created();
+}
+
+fn try_save_created() -> bool {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+            return false;
+        }
         _ => {}
     }
+    true
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -655,6 +663,7 @@ enum Job {
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    Flush(Sender<bool>),
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs.
@@ -671,13 +680,23 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         replace,
     }) {
         pending.remove(name);
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
 
-/// The entries given to the writer and not written yet.
-pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
+/// Acknowledge the preceding writes and save the final creation list on the same writer.
+pub(crate) fn flush_preload(timeout: Duration) -> Result<(), &'static str> {
+    let (done, confirmed) = channel();
+    if !send(Job::Flush(done)) {
+        return Err("could not contact the cache writer");
+    }
+    match confirmed.recv_timeout(timeout) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("one or more cache entries could not be saved"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("cache writer timed out"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("cache writer stopped"),
+    }
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
@@ -710,6 +729,13 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::Flush(done) => {
+                        let listed = try_save_created();
+                        let complete = listed
+                            && COUNTS.write_failed.load(Relaxed) == 0
+                            && COUNTS.blob_failed.load(Relaxed) == 0;
+                        let _ = done.send(complete);
                     }
                 }
             }

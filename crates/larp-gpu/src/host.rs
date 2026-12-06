@@ -12851,7 +12851,19 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let elapsed = now - before;
+            self.intervals.push(elapsed.as_micros().min(u128::from(u32::MAX)) as u32);
+            if elapsed >= std::time::Duration::from_millis(250) {
+                let [compiled, loaded, compiling, pending] = crate::pipeline::host_counts();
+                tracing::info!(
+                    interval_ms = elapsed.as_millis() as u64,
+                    compiled,
+                    loaded,
+                    compiling,
+                    pending,
+                    "long interval between presents"
+                );
+            }
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
