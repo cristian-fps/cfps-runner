@@ -159,9 +159,13 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One the title created during its world's load
         // (`LARP_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
-        // asked for it.
+        // asked for it. With `blobs::precompile` (once per driver on NVIDIA)
+        // none is passed over: each is created and, unless kept, let go below.
         let world = self.world.load(Ordering::Relaxed);
-        let warming = !self.computes() && !world && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes()
+            && !world
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !super::blobs::precompile();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -1082,11 +1086,14 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // The once-per-driver pass is shown as the one-time compile.
+            let loading_cache = loaded > 0 && loaded >= compiled && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    // Before a preload run leaves (`preload_done` exits).
+                    super::blobs::precompile_done();
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
