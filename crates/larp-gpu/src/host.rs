@@ -9368,9 +9368,10 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
+        let mut setup = false;
         for r in runs {
             let repeat = r.repeat();
+            setup |= repeat.syncs;
             if repeat.again {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
@@ -9390,8 +9391,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // Start indices are only needed when diagnostics time each list separately.
+        #[cfg(feature = "diagnostics")]
+        let mut firsts = Vec::new();
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -9486,7 +9488,7 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut groups_of = Vec::with_capacity(if late { runs.len() } else { 0 });
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -9517,7 +9519,10 @@ impl Host {
             }
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            if !late && timing() {
+                firsts.push(lists.len());
+            }
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -9550,7 +9555,9 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
+            if late {
+                groups_of.push(ends.len());
+            }
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
@@ -9694,29 +9701,22 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            // Copy from each locked list straight into the submission's vectors.
+            // The ordering and the fence associated with each write stay the same.
+            let mut backs = Vec::new();
+            let mut writes = Vec::new();
+            for (list, &group) in runs.iter().zip(&groups_of) {
+                let deferred = list.deferred();
+                backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
+                    if row == 0 || rows == 0 {
+                        return None;
+                    }
+                    let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                    Some((at, at.saturating_add(span)))
+                }));
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -9840,7 +9840,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
