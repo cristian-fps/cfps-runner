@@ -1,8 +1,19 @@
-# CFPS's runner
+# CFPS's runner — RTX 30 · Ryzen 5000 · DDR4 Edition
+
+![RTX 30](https://img.shields.io/badge/NVIDIA-RTX%2030-76B900?logo=nvidia&logoColor=white)
+![Ryzen 5000](https://img.shields.io/badge/AMD-Ryzen%205000-ED1C24?logo=amd&logoColor=white)
+![DDR4](https://img.shields.io/badge/RAM-DDR4%2032%20GB-555)
+![DLSS + MVFG](https://img.shields.io/badge/DLSS%20%2B%20MVFG-3x-76B900)
+![Licencia](https://img.shields.io/badge/licencia-GPL--3.0-blue)
 
 Fork de **[Larp](https://github.com/larpcity/larp)** (rama CNF / «Community Enhanced Fork», a su vez basada en
-[VIctory](https://github.com/Marvisak/VIctory)) afinado para **NVIDIA RTX serie 30**. Es una capa de compatibilidad
-que ejecuta un título de Xbox Series en Windows a partir de archivos que aporta el usuario.
+[VIctory](https://github.com/Marvisak/VIctory)) **afinado y medido en un PC de gama RTX 30 + Ryzen 5000 + DDR4**
+(RTX 3080 10 GB, Ryzen 9 5900X, 32 GB DDR4). Es una capa de compatibilidad que ejecuta un título de Xbox Series en
+Windows a partir de archivos que aporta el usuario.
+
+Hecho para el PC de gama alta de la generación anterior: no pierde calidad gráfica ni pone limitador de fps; ataca
+los tirones y el trabajo que el driver de NVIDIA hace lento. Si lo pruebas en otra tarjeta o procesador, tu informe
+ayuda (fps, tarjeta, CPU, RAM).
 
 **Este repositorio no contiene archivos, código ni recursos del juego.** Necesitas tu propia copia. No está
 afiliado ni respaldado por el desarrollador ni el editor del juego.
