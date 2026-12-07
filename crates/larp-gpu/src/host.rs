@@ -13757,8 +13757,15 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             if !crate::dlssfg::before_resize() {
-                // Frame generation's lists may still name the buffers: tried again next frame.
-                tracing::warn!(frame, "swap chain: buffers not made again yet, frame generation's lists still run");
+                // Frame generation's lists may still name the buffers: this frame is not shown
+                // (the title is told nothing; the buffers are the layer's) and the next one tries
+                // again. Said for the first few and then at each doubling (a removed device
+                // never lets it through).
+                static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = NOT_YET.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::warn!(frame, times = n, "swap chain: buffers not made again yet, frame generation's lists still run");
+                }
                 return None;
             }
             self.present_queue_idle();
