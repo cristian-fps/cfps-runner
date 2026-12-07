@@ -563,16 +563,25 @@ fn premake(ops: &[Op]) {
         }
     }
     unmade.retain(|h| h.made().is_none() && !h.unmade());
+    // One of each (a copy may name a texture an upload of the same ops names).
+    unmade.sort_by_key(|h| Arc::as_ptr(h) as usize);
+    unmade.dedup_by(|a, b| Arc::ptr_eq(a, b));
     if unmade.is_empty() {
         return;
     }
-    static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Vec<Arc<Hosted>>>>> = std::sync::OnceLock::new();
+    /// The most batches waiting for the thread: past them a batch is not made ahead, and
+    /// the drain makes its textures as with the switch off (the same textures).
+    const WAITING: usize = 64;
+    static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>>> = std::sync::OnceLock::new();
     let sender = MAKER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<Arc<Hosted>>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Arc<Hosted>>>(WAITING);
         let spawned = std::thread::Builder::new().name("larp mip textures".into()).spawn(move || {
             while let Ok(batch) = rx.recv() {
                 for h in batch {
-                    let _ = h.texture(crate::texevents::Maker::Thread);
+                    // (made meanwhile by a drain, or let go: nothing to do)
+                    if h.made().is_none() && !h.unmade() {
+                        let _ = h.texture(crate::texevents::Maker::Thread);
+                    }
                 }
             }
         });
@@ -588,7 +597,7 @@ fn premake(ops: &[Op]) {
         }
     });
     if let Some(sender) = sender {
-        let _ = sender.send(unmade);
+        let _ = sender.try_send(unmade);
     }
 }
 
