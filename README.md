@@ -64,6 +64,31 @@ generación de fotogramas, dentro del ruido de ±1–2 fps). El juego va limitad
 
 Prueba de estabilidad: 15 min en el mundo apagando y encendiendo la generación de fotogramas 4 veces, sin cierres.
 
+### Resistencia: 45 min en el mundo, sin generación de fotogramas
+
+Build de `74374a5`, 1080p, DLSS calidad, generación de fotogramas apagada, cámara girando sin parar en la casa del
+inicio, 5 tramos de 9 min (con `LARP_D3D12_DRED=1`, que encarece algo la GPU):
+
+| Tramo | fps | GPU ms/fotograma | p95 ms entre imágenes |
+|---|---|---|---|
+| 0–9 min | 20,8 | 40,6 | 60,2 |
+| 9–18 min | 21,5 | 41,0 | 58,1 |
+| 18–27 min | 21,7 | 41,2 | 58,0 |
+| 27–36 min | 21,6 | 41,3 | 58,1 |
+| 36–45 min | 21,4 | 41,7 | 59,7 |
+
+**0 cierres en 45 min**, con el proceso vivo al final. Antes de eso hubo 2 cierres `0x887A0005`, a los 46 y a los
+10 min: el «shader heap» del driver de NVIDIA seguía en sus 512 MiB por defecto para el ejecutable renombrado (ver
+[Si se cierra con 0x887A0005](#si-se-cierra-con-0x887a0005)). DRED confirmó que la retirada venía de fuera de las
+listas de comandos.
+
+| | | |
+|---|---|---|
+| ![Reflejos al atardecer](docs/capturas/resistencia-45min-vista-1.jpg) | ![Sombras y reflejos en el muelle](docs/capturas/resistencia-45min-vista-2.jpg) | ![Exterior de la casa](docs/capturas/resistencia-45min-vista-3.jpg) |
+
+Capturas al final de la prueba, en la misma sesión (generación apagada; el contador de fps del overlay es el del
+fotograma real).
+
 Herramientas nuevas para medir: `LARP_SETTINGS_LIVE=<archivo>` (cambiar opciones con el juego abierto, para A/B en
 una sola partida), `LARP_SLOW_SUBMIT_MS`, `LARP_CPU_SAMPLE` y `LARP_STALL_SAMPLE` (muestreo de hilos en cada tirón).
 
@@ -83,6 +108,20 @@ Compilar:
 ```
 cargo build --release -p larp
 ```
+
+### Si se cierra con 0x887A0005
+
+En NVIDIA, la causa más común es el «shader heap» del driver, que por defecto tiene 512 MiB. `nv-profile` lo sube a
+2048 MiB (o a 1024 en tarjetas de 8 GB) en un perfil propio del driver. **El perfil va por nombre de ejecutable**:
+si renombras el exe (como hace este fork, `larp-1.1.8-rtx3080-pq2.exe`), ejecuta la orden con ese exe y añade con
+`--exe` cualquier otro nombre que uses. Una vez, desde un PowerShell de **administrador**:
+
+```powershell
+& "<carpeta de Larp>\bin\larp-1.1.8-rtx3080-pq2.exe" nv-profile --mb 2048 --exe otro-nombre.exe
+```
+
+Sin `--mb` (y sin administrador) muestra el tamaño de cada exe; `nv-profile --remove` borra el perfil. Si el
+juego se cierra con el heap a 512 MiB, la línea del error lo dice con el nombre exacto del exe.
 
 ## Créditos y licencia
 
