@@ -1124,7 +1124,12 @@ impl Presenting {
                     present.Wait(fence, behind)?;
                 }
                 present.ExecuteCommandLists(&[Some(own.list.cast()?)]);
-                present.Signal(&self.present_fence, value)
+                // Sent: if the signal fails, still counted as sent with this value, which
+                // never comes, so that neither the list nor what waits on it is used again.
+                if let Err(e) = present.Signal(&self.present_fence, value) {
+                    tracing::warn!(error = %e, "frame generation: a list of ours ran on the present queue with no signal after it; kept");
+                }
+                Ok(())
             })()
         };
         match ran {

@@ -9584,7 +9584,12 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            // Sent: if the signal fails, still Ok, so that the caller counts the list as
+            // sent with `value`, which never comes: neither it nor what waits on it is
+            // used again (a failure here is the caller's "not sent", which it reuses).
+            if let Err(e) = self.queues[crate::queues::GRAPHICS].Signal(fence, value) {
+                tracing::warn!(error = %e, value, "own list: sent with no signal after it; kept");
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
