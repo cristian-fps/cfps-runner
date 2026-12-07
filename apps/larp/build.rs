@@ -136,6 +136,12 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    // The defines that change what dxc makes beside the sources (`compile`): stamped beside
+    // the outputs, so a build with other ones (`diagnostics`' LARP_RT_COUNTS) compiles every
+    // file again instead of taking DXIL made with or without the counters.
+    let flags = if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some() { "LARP_RT_COUNTS\n" } else { "\n" };
+    let stamp = out.join("defines.txt");
+    let stale = std::fs::read_to_string(&stamp).ok().as_deref() != Some(flags);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
@@ -169,7 +175,7 @@ fn replacements() {
             }
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if !stale && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
             if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
@@ -178,4 +184,7 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    if stale {
+        std::fs::write(&stamp, flags).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
 }
