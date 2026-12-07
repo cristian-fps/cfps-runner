@@ -609,6 +609,54 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    live_file_watch();
+}
+
+/// `LARP_SETTINGS_LIVE=<file>`: `key = value` lines, read again whenever the
+/// file changes, each given as the menu (F10) would give it
+/// ([`menu::change`]): for measuring settings in one run. Off unless set.
+fn live_file_watch() {
+    let Some(path) = std::env::var_os("LARP_SETTINGS_LIVE").map(PathBuf::from) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new().name("larp-settings-live".into()).spawn(move || {
+        let mut seen: Option<std::time::SystemTime> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+            if seen == Some(modified) {
+                continue;
+            }
+            seen = Some(modified);
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let mut guard = state();
+            let Some(s) = guard.as_mut() else { continue };
+            for line in text.lines() {
+                let Some((key, value)) = line.split_once('=') else { continue };
+                let (key, value) = (key.trim(), value.trim());
+                // A switch the layer reads as it runs (an A/B in one run).
+                if key.starts_with("LARP_") {
+                    // SAFETY: Rust's own environment lock guards the
+                    // layer's reads; the title does not read these.
+                    unsafe { std::env::set_var(key, value) };
+                    larp_gpu::live::set(key, value);
+                    println!("settings       live: {key} = {value}");
+                    continue;
+                }
+                let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
+                    println!("settings       live: unknown key `{key}`");
+                    continue;
+                };
+                match parse(s.opts[o].def, value) {
+                    Some(pick) => menu::change(s, o, pick),
+                    None => println!("settings       live: `{value}` is not a value of {key}"),
+                }
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("settings: no thread for LARP_SETTINGS_LIVE ({e})");
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

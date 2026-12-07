@@ -536,7 +536,60 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ops: Vec<Op> = ops.into_iter().collect();
+    premake(&ops);
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+}
+
+/// (`LARP_PREMAKE_MIP_TEXTURES`, live) The host textures `ops` need that
+/// are not made yet, made on a thread of their own as the ops are queued
+/// rather than by the drain that sends them, which otherwise makes them
+/// one after another on the submission's path. Each is made once
+/// (`Hosted::texture` is a once-cell): a drain that gets to one first
+/// makes it itself, or waits for the making under way.
+fn premake(ops: &[Op]) {
+    if !crate::live::PREMAKE_MIP_TEXTURES.on() {
+        return;
+    }
+    let mut unmade: Vec<Arc<Hosted>> = Vec::new();
+    for op in ops {
+        match op {
+            Op::Upload { into, .. } => unmade.push(into.clone()),
+            Op::Copy { from, into, .. } => {
+                unmade.push(from.clone());
+                unmade.push(into.clone());
+            }
+            Op::Shows { .. } => {}
+        }
+    }
+    unmade.retain(|h| h.made().is_none() && !h.unmade());
+    if unmade.is_empty() {
+        return;
+    }
+    static MAKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Vec<Arc<Hosted>>>>> = std::sync::OnceLock::new();
+    let sender = MAKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Arc<Hosted>>>();
+        let spawned = std::thread::Builder::new().name("larp mip textures".into()).spawn(move || {
+            while let Ok(batch) = rx.recv() {
+                for h in batch {
+                    let _ = h.texture(crate::texevents::Maker::Thread);
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => {
+                tracing::info!("mips: host textures made ahead on a thread of their own (LARP_PREMAKE_MIP_TEXTURES)");
+                Some(tx)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "mips: no thread to make host textures ahead: the drains make them");
+                None
+            }
+        }
+    });
+    if let Some(sender) = sender {
+        let _ = sender.send(unmade);
+    }
 }
 
 /// What waits for the submission about to start, in order.
@@ -1522,6 +1575,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
+    premake(&ops);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
@@ -1927,6 +1981,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
+            premake(&ops);
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);

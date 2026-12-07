@@ -205,6 +205,10 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // `LARP_CPU_SAMPLE=<start s>,<seconds>`: where the busy threads spend their time.
+    larp_loader::cpu_sample_on_schedule();
+    // `LARP_STALL_SAMPLE=<ms>`: every thread's stacks through each long gap between presents.
+    larp_loader::stall_sample_on_schedule();
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

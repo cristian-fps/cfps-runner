@@ -182,6 +182,23 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
+/// `LARP_REFLEX_LIMIT_FPS=<n>` (5 to 240): the title's frames start no
+/// closer than 1/n s apart, paced by the driver's Reflex sleep (with Reflex
+/// on): even frame times below what the card holds, for the frame
+/// generator to fill evenly. The game clock still runs by real time. Unset:
+/// no limit.
+fn limit_interval_us() -> u32 {
+    static US: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let Some(fps) = std::env::var("LARP_REFLEX_LIMIT_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()) else {
+            return 0;
+        };
+        let us = (1e6 / fps.clamp(5.0, 240.0)).round() as u32;
+        tracing::info!(fps, us, "Reflex: frames paced at least {us} us apart (LARP_REFLEX_LIMIT_FPS)");
+        us
+    })
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
@@ -207,7 +224,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: limit_interval_us(),
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],

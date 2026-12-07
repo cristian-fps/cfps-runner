@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -129,30 +129,94 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission timed for [`slow`].
+    timed: bool,
+}
+
+/// `LARP_SLOW_SUBMIT_MS=<ms>`: a submission that takes longer is said in the
+/// log with its time by stage. Unset: off.
+fn slow_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("LARP_SLOW_SUBMIT_MS").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// The submission's start, the stage it is in and since when, the
+/// microseconds of each stage ([`slow_ms`]).
+struct Slow {
+    start: std::time::Instant,
+    place: Place,
+    since: std::time::Instant,
+    us: [u64; 32],
+}
+
+thread_local! {
+    static SLOW: RefCell<Option<Slow>> = const { RefCell::new(None) };
+}
+
+fn slow_to(place: Place) {
+    SLOW.with(|s| {
+        if let Some(t) = s.borrow_mut().as_mut() {
+            let now = std::time::Instant::now();
+            t.us[t.place as usize] += (now - t.since).as_micros() as u64;
+            (t.place, t.since) = (place, now);
+        }
+    });
+}
+
+fn slow_end() {
+    let Some(t) = SLOW.with(|s| s.borrow_mut().take()) else { return };
+    let mut us = t.us;
+    us[t.place as usize] += t.since.elapsed().as_micros() as u64;
+    let total = t.start.elapsed().as_millis() as u64;
+    if slow_ms().is_some_and(|ms| total >= ms) {
+        let mut parts: Vec<(u64, Place)> = Vec::new();
+        for p in [Place::Lock, Place::Plan, Place::Blocked, Place::Sweep, Place::Begin, Place::AskOnce, Place::Steps,
+            Place::Preludes, Place::Flush, Place::Snapshots, Place::PiecesSend, Place::TextureSend, Place::SmallSend,
+            Place::CardBefore, Place::Execute, Place::After, Place::Sync] {
+            if us[p as usize] >= 500 {
+                parts.push((us[p as usize], p));
+            }
+        }
+        parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let text: Vec<String> = parts.iter().map(|(u, p)| format!("{p:?} {:.1}", *u as f64 / 1000.0)).collect();
+        tracing::info!("slow submission: {total} ms (LARP_SLOW_SUBMIT_MS), ms by stage: {}", text.join(", "));
+    }
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = slow_ms().is_some() && SLOW.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.is_some() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        *s = Some(Slow { start: now, place: Place::Lock, since: now, us: [0; 32] });
+        true
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            slow_end();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +231,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    slow_to(place);
     if !larp_tracy::ON {
         return;
     }

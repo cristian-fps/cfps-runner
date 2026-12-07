@@ -3262,16 +3262,73 @@ static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::ne
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+fn slow_said() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SLOW_SUBMIT_MS").is_some())
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+#[track_caller]
+fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
+    if !slow_said() {
+        return BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    }
+    if let Ok(g) = BUFFERS.try_read() {
+        return g;
+    }
+    let t0 = std::time::Instant::now();
+    let g = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    let us = t0.elapsed().as_micros();
+    if us >= 2000 {
+        tracing::info!(
+            "title buffer table: a read waited {:.1} ms at {}",
+            us as f64 / 1000.0,
+            std::panic::Location::caller()
+        );
+    }
+    g
+}
+
+/// The table's write guard; diagnostics (`LARP_SLOW_SUBMIT_MS`): one held
+/// 2 ms or more is said with where it was taken.
+struct BuffersMut {
+    guard: std::sync::RwLockWriteGuard<'static, Buffers>,
+    t0: Option<(std::time::Instant, &'static std::panic::Location<'static>)>,
+}
+
+impl std::ops::Deref for BuffersMut {
+    type Target = Buffers;
+    fn deref(&self) -> &Buffers {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for BuffersMut {
+    fn deref_mut(&mut self) -> &mut Buffers {
+        &mut self.guard
+    }
+}
+
+impl Drop for BuffersMut {
+    fn drop(&mut self) {
+        if let Some((t0, at)) = self.t0 {
+            let us = t0.elapsed().as_micros();
+            if us >= 2000 {
+                tracing::info!("title buffer table: written under its lock for {:.1} ms at {}", us as f64 / 1000.0, at);
+            }
+        }
+    }
+}
+
+#[track_caller]
+fn buffers_mut() -> BuffersMut {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
-    map
+    BuffersMut {
+        guard: map,
+        t0: slow_said().then(|| (std::time::Instant::now(), std::panic::Location::caller())),
+    }
 }
 
 /// How often the table of title buffers was opened for a change

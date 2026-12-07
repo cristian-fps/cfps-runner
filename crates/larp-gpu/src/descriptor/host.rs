@@ -18,6 +18,12 @@ use crate::host::host;
 
 const MADE_STRIPES: usize = 64;
 
+/// [`HostHeap`]'s makings look up a placed buffer view's host copy before
+/// their stripe lock (`LARP_PREMAKE_COPIES=0`: not).
+fn premake_copies() -> bool {
+    crate::live::PREMAKE_COPIES.on()
+}
+
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
@@ -1688,9 +1694,29 @@ impl HostHeap {
             }
             return None;
         }
+        // A placed buffer view's host copy is made on its first use
+        // (`crate::shadow`, milliseconds: a resource made and its first
+        // upload). Looked up here, before the stripe lock, from the record
+        // as it is now: the making below finds it made, and a submission's
+        // drain does not wait for it on this stripe. The lookup only makes
+        // what the making would (a record changed meanwhile is read again
+        // under the lock as always). `LARP_PREMAKE_COPIES=0`: not done.
+        if for_draw && premake_copies() {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG
+                && let Some(view) = view_at(i, generation)
+                && matches!(&view, View::Placed(_, resource, _) if resource[0] == 1)
+                && let Some((address, len)) = buffer_extent(&view)
+            {
+                drop(crate::shadow::found(address, len));
+            }
+        }
         let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = crate::texevents::timed(0, || stripe.lock().unwrap_or_else(|e| e.into_inner()));
+        // Diagnostics (`LARP_SLOW_SUBMIT_MS`): a making that holds its
+        // stripe 4 ms or more is said (dropped before the guard above).
+        let _held = crate::texevents::HeldTimer::new(format_args!("{by:?}"), index);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -1833,7 +1859,7 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                match crate::texevents::timed(1, || crate::texevents::hold(handle, key, &view, for_draw)) {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -1913,7 +1939,7 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
-            let kept = if later {
+            let kept = crate::texevents::timed(2, || if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
@@ -1942,7 +1968,7 @@ impl HostHeap {
                 event.map(|(kept, _)| (kept, 0))
             } else {
                 make(&view, self.cpu(index))
-            };
+            });
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -1976,7 +2002,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                crate::texevents::timed(3, || self.keep(index, kept.flatten()));
             }
         }
         Some(view)
@@ -2628,11 +2654,11 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = crate::texevents::timed(4, || crate::shadow::found(address, len)) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = crate::texevents::timed(5, || buffer_srv_on(&shadow, address, len, desc, at))?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -2839,7 +2865,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let Some(shadow) = crate::texevents::timed(4, || crate::shadow::found(address, len)) else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -3195,6 +3221,15 @@ fn constant_bytes(size: u32) -> u32 {
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
+    crate::texevents::held_kind(match view {
+        View::Constant(..) => "constant",
+        View::Shader(..) => "shader of object",
+        View::Unordered(..) => "unordered of object",
+        View::Placed(_, r, _) if r[0] == 1 => "placed buffer",
+        View::Placed(true, ..) => "placed unordered texture",
+        View::Placed(false, ..) => "placed texture",
+        _ => "other",
+    });
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;

@@ -161,7 +161,10 @@ impl Pending {
         // (`LARP_KEEP_WORLD_LOAD`) is made and kept below, as if a draw had
         // asked for it. With `blobs::precompile` (once per driver on NVIDIA)
         // none is passed over: each is created and, unless kept, let go below.
-        let world = self.world.load(Ordering::Relaxed);
+        // A graphics pipeline an earlier run drew with (`LARP_KEEP_USED`,
+        // [`drawn`]): made and kept as one of the world's load, so its first
+        // draw does not make it again from its blob in the world.
+        let world = self.world.load(Ordering::Relaxed) || drawn::kept(&self.key);
         let warming = !self.computes()
             && !world
             && self.asked.load(Ordering::Relaxed) == u64::MAX
@@ -350,10 +353,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if !p.computes() {
+            drawn::note(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1767,5 +1774,71 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+}
+
+/// The graphics pipelines draws asked for, across runs (`LARP_KEEP_USED=1`):
+/// each first ask of a run appends its key to `drawn-keys.txt` in the
+/// pipeline cache's folder, and a start keeps every key listed there made
+/// from the menu's hold on ([`Pending::make`]), instead of releasing it and
+/// making it again from its blob at its first draw in the world (100 to 400
+/// ms each, on the thread that draws). A few thousand pipelines, not the
+/// hundred thousand the lists name. Off unless set.
+mod drawn {
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_KEEP_USED").is_some_and(|v| v != "0"))
+    }
+
+    fn path() -> Option<std::path::PathBuf> {
+        super::super::blobs::dir().map(|d| d.join("drawn-keys.txt"))
+    }
+
+    /// The keys earlier runs drew with, read once.
+    fn earlier() -> &'static HashSet<String> {
+        static SET: OnceLock<HashSet<String>> = OnceLock::new();
+        SET.get_or_init(|| {
+            let set: HashSet<String> = path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| t.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default();
+            tracing::info!(pipelines = set.len(), "pipelines: drawn with in earlier runs, kept from the hold on (LARP_KEEP_USED)");
+            set
+        })
+    }
+
+    /// `LARP_KEEP_USED=all`: every graphics pipeline is kept from its
+    /// making on, the lists' whole (about 11 GB more resident for 88,000).
+    fn all() -> bool {
+        static ALL: OnceLock<bool> = OnceLock::new();
+        *ALL.get_or_init(|| {
+            let all = std::env::var("LARP_KEEP_USED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"));
+            if all {
+                tracing::info!("pipelines: every graphics pipeline kept from its making on (LARP_KEEP_USED=all)");
+            }
+            all
+        })
+    }
+
+    pub(super) fn kept(key: &str) -> bool {
+        on() && (all() || earlier().contains(key))
+    }
+
+    pub(super) fn note(key: &str) {
+        if !on() || earlier().contains(key) {
+            return;
+        }
+        static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+        let file = FILE.get_or_init(|| {
+            path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(Mutex::new)
+        });
+        if let Some(f) = file {
+            let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(f, "{key}");
+        }
     }
 }

@@ -18,8 +18,26 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+    let poll = poll_sleep_us().filter(|_| matches!(ms, 1 | 2));
+    larp_gpu::framewaits::title_sleep(place, ms, || match poll {
+        // A short poll's sleep (the render thread's wait at a frame's end):
+        // a high-resolution sleep of `LARP_POLL_SLEEP_US`, so the title
+        // looks again sooner than the 1 ms timer's 2-3 ms. Off by default.
+        Some(us) => std::thread::sleep(std::time::Duration::from_micros(us)),
+        // SAFETY: plain wait.
+        None => unsafe { windows_sys::Win32::System::Threading::Sleep(ms) },
+    });
+}
+
+/// `LARP_POLL_SLEEP_US`: microseconds a `Sleep(1)` or `Sleep(2)` of the title
+/// sleeps instead (50 to 2000); unset, the title's own.
+fn poll_sleep_us() -> Option<u64> {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let us = std::env::var("LARP_POLL_SLEEP_US").ok()?.trim().parse::<u64>().ok()?.clamp(50, 2000);
+        tracing::info!(us, "waits: the title's Sleep(1) and Sleep(2) sleep {us} us (LARP_POLL_SLEEP_US)");
+        Some(us)
+    })
 }
 
 pub(crate) fn module() -> HleModule {

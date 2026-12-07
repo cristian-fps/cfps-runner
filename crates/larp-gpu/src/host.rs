@@ -108,6 +108,21 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// (`LARP_PRESENT_QUEUE`) A queue of its own, at high priority, that the
+    /// swap chain presents on: the pictures frame generation shows between
+    /// the title's frames go there, not behind the title's next frame on the
+    /// graphics queue. With its fences: one the graphics queue signals for
+    /// it to wait on, one it signals for others.
+    present_queue: Option<ID3D12CommandQueue>,
+    present_after_graphics: ID3D12Fence,
+    present_after_graphics_sent: std::sync::atomic::AtomicU64,
+    present_signals: ID3D12Fence,
+    present_signals_sent: std::sync::atomic::AtomicU64,
+    /// The swap chain was made on `present_queue`.
+    present_queue_used: std::sync::atomic::AtomicBool,
+    /// Held while a value of `present_signals` is taken and signalled, so
+    /// the fence only goes up.
+    present_lock: Mutex<()>,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -189,6 +204,35 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_COPIES_ON_GRAPHICS=1` (off by default: an A/B in one run showed no gain): the copies sent ahead of a
+/// graphics submission go on the graphics queue, ahead of its lists, while
+/// no submission has gone to the compute queue; behind them in the queue's
+/// order, the lists need no wait for the copy queue.
+fn copies_on_graphics() -> bool {
+    // Read at each submission: `LARP_SETTINGS_LIVE` may switch it.
+    static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let on = std::env::var_os("LARP_COPIES_ON_GRAPHICS").is_some_and(|v| v == "1");
+    if WAS.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(on, "perf: copies ahead of a graphics submission on the graphics queue (LARP_COPIES_ON_GRAPHICS)");
+    }
+    on
+}
+
+thread_local! {
+    /// The submission this thread sends now puts its copies on the
+    /// graphics queue ([`copies_on_graphics`]).
+    static COPIES_ON_GFX_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The closed lists of those copies, for the head of the submission's
+    /// lists.
+    static GFX_COPY_LISTS: std::cell::RefCell<Vec<ID3D12CommandList>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Copies went on the graphics queue at some time.
+static GFX_COPIES_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A submission went to the compute queue at some time: copies go to the
+/// copy queue from then on.
+static COMPUTE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
@@ -2000,6 +2044,32 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_queue = if present_queue_on() {
+            let made = [D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL].into_iter().find_map(|priority| {
+                device
+                    .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        Priority: priority.0,
+                        ..Default::default()
+                    })
+                    .ok()
+                    .map(|q| (q, priority))
+            });
+            match made {
+                Some((q, priority)) => {
+                    tracing::info!(priority = priority.0, "present queue: the swap chain presents on a queue of its own (LARP_PRESENT_QUEUE)");
+                    Some(q)
+                }
+                None => {
+                    tracing::warn!("present queue: not made; presents stay on the graphics queue");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let present_after_graphics: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_signals: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -2026,6 +2096,13 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            present_queue,
+            present_after_graphics,
+            present_after_graphics_sent: std::sync::atomic::AtomicU64::new(0),
+            present_signals,
+            present_signals_sent: std::sync::atomic::AtomicU64::new(0),
+            present_queue_used: std::sync::atomic::AtomicBool::new(false),
+            present_lock: Mutex::new(()),
             event,
             rtv_size,
             messages,
@@ -6620,12 +6697,15 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let mut parts = SmallParts::new();
         let pieces = crate::pieces::take();
+        parts.at(0);
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
             Vec::new()
         };
+        parts.at(1);
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
@@ -6634,7 +6714,9 @@ impl Host {
         } else {
             None
         };
+        parts.at(2);
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        parts.n = [pieces.len(), up.len(), heap.as_ref().map_or(0, |(q, _)| q.len()), owned.len()];
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -6673,7 +6755,9 @@ impl Host {
                     });
                 }
             }
+            parts.at(3);
             self.copy_send_refs(number, &copies);
+            parts.at(4);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -6702,6 +6786,7 @@ impl Host {
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
+            parts.at(5);
         }
         if owned.is_empty() {
             return;
@@ -6945,9 +7030,35 @@ impl Host {
                 }
             }
         };
+        // (`LARP_COPIES_ON_GRAPHICS`) On the graphics queue, ahead of the
+        // submission's lists, which then need no wait for the copy queue.
+        let on_gfx = COPIES_ON_GFX_NOW.with(|c| c.get());
+        let get_list = || if on_gfx { self.small_list() } else { self.copy_list() };
+        let exec = |list: &ID3D12GraphicsCommandList| -> windows::core::Result<()> {
+            // SAFETY: a closed list of ours on the queue of its type.
+            unsafe {
+                if on_gfx {
+                    // Sent at the head of the submission's own lists.
+                    let list: ID3D12CommandList = list.cast()?;
+                    GFX_COPY_LISTS.with_borrow_mut(|l| l.push(list));
+                } else {
+                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                }
+            }
+            Ok(())
+        };
+        let keep = |number: u64, small: Small| {
+            if on_gfx {
+                keep_small(number, small, Vec::new());
+                GFX_COPIES_EVER.store(true, Ordering::Relaxed);
+            } else {
+                keep_copy(number, small);
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            }
+        };
         let mut first_list: Option<Small> = None;
         if opt && runs.len() > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+            let Some((lease, list)) = get_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
@@ -6975,52 +7086,92 @@ impl Host {
                             emit_run(&list, run, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        exec(&list)?;
                         Ok(())
                     })
                 };
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, (lease, list));
+                keep(number, (lease, list));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        let mut cuts = [0u64; 4];
+        let cuts_t0 = std::time::Instant::now();
+        let n_runs = runs.len();
+        // Diagnostics (`LARP_SLOW_SUBMIT_MS`): how far behind the copy queue
+        // and the card are when the send starts, to tell a copy queue that
+        // is full from a call held elsewhere.
+        // SAFETY: plain queries.
+        let behind0 = slow_ms_set().then(|| unsafe {
+            (
+                self.copy_sent.load(Ordering::Acquire).saturating_sub(self.copy_fence.GetCompletedValue()),
+                number.saturating_sub(FINISHED.load(Ordering::Acquire)),
+                self.copy_fence.GetCompletedValue(),
+            )
+        });
         for run in &mut runs {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let c0 = std::time::Instant::now();
+            let Some((lease, list)) = first_list.take().or_else(get_list) else {
                 fail(format_args!("no list for the copy queue"));
             };
+            cuts[0] += c0.elapsed().as_micros() as u64;
             let mut local = [0u64; 2 * COPY_CLASSES];
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let c1 = std::time::Instant::now();
                     emit_run(&list, run, &mut local);
+                    cuts[1] += c1.elapsed().as_micros() as u64;
+                    let c2 = std::time::Instant::now();
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    cuts[2] += c2.elapsed().as_micros() as u64;
+                    let c3 = std::time::Instant::now();
+                    exec(&list)?;
+                    cuts[3] += c3.elapsed().as_micros() as u64;
                     Ok(())
                 })
             };
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
+            keep(number, (lease, list));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+        if cuts_t0.elapsed().as_millis() >= 20 && slow_ms_set() {
+            let (copy_behind, subs_behind, done0) = behind0.unwrap_or_default();
+            // SAFETY: a plain query.
+            let done1 = unsafe { self.copy_fence.GetCompletedValue() };
+            let bytes: u64 = copies.iter().map(|c| c.len).sum();
+            tracing::info!(
+                "slow copy_send: {:.1} ms, {} runs ({} copies, {} KB): list had {:.1}, recorded {:.1}, closed {:.1}, executed {:.1}; at the start copy signals not reached {}, submissions not finished {}; copy signals reached during it {}",
+                cuts_t0.elapsed().as_secs_f64() * 1000.0,
+                n_runs,
+                copies.len(),
+                bytes / 1024,
+                cuts[0] as f64 / 1000.0,
+                cuts[1] as f64 / 1000.0,
+                cuts[2] as f64 / 1000.0,
+                cuts[3] as f64 / 1000.0,
+                copy_behind,
+                subs_behind,
+                done1.saturating_sub(done0),
+            );
         }
     }
 
@@ -7112,12 +7263,25 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let t0 = std::time::Instant::now();
+        if slow_ms_set() {
+            crate::texevents::WAIT_TIMED.with(|t| t.set(true));
+        }
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
-        if let Some(drained) = crate::texevents::take() {
+        let t1 = std::time::Instant::now();
+        let mut n_up = 0usize;
+        let taken = crate::texevents::take();
+        TS_TAKE_US.store(t1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some(drained) = taken {
+            n_up = drained.uploads.len();
+            TS_COUNTS[0].store(drained.mirrors.len() as u64, Ordering::Relaxed);
+            TS_COUNTS[1].store(drained.unbind.len() as u64, Ordering::Relaxed);
             self.texture_drain(number, drained);
         }
+        let t2 = std::time::Instant::now();
+        let _timed = TextureSendTimes { t0, t1, t2, n_up };
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -7167,6 +7331,7 @@ impl Host {
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
+            let making = std::time::Instant::now();
             let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
                 .uploads
                 .iter()
@@ -7174,6 +7339,7 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
+            TEXTURE_MAKE_US.store(making.elapsed().as_micros() as u64, Ordering::Relaxed);
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -7233,9 +7399,28 @@ impl Host {
                 retire(buffer);
             }
         }
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+        let mirroring = std::time::Instant::now();
+        if par_textures() && drained.mirrors.len() >= PAR_MIN_MIRRORS {
+            // Each slot is made from its own record as it is now, whatever
+            // the order: the slots go to the workers in runs, once each.
+            let mut handles = drained.mirrors;
+            handles.sort_unstable();
+            handles.dedup();
+            par_each(&handles, |&handle| crate::descriptor::mirror_now(handle));
+        } else {
+            // Each slot is made from its record as it is now: once is the
+            // same as several times in a row (`LARP_MIRROR_DEDUP=0`: each).
+            let mut handles = drained.mirrors;
+            if mirror_dedup() {
+                handles.sort_unstable();
+                handles.dedup();
+            }
+            TS_COUNTS[0].store(handles.len() as u64 | (TS_COUNTS[0].load(Ordering::Relaxed) << 32), Ordering::Relaxed);
+            for handle in handles {
+                crate::descriptor::mirror_now(handle);
+            }
         }
+        TS_MIRROR_US.store(mirroring.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -7256,10 +7441,37 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
+        let looking = std::time::Instant::now();
         crate::mips::submission();
+        TS_MIPLOOK_US.store(looking.elapsed().as_micros() as u64, Ordering::Relaxed);
         let ops = crate::mips::take();
+        TS_COUNTS[2].store(ops.len() as u64, Ordering::Relaxed);
         if ops.is_empty() {
             return;
+        }
+        // The textures the ops need that are not made yet, made on the
+        // workers ahead of the list (each is made once, by whichever asks
+        // first: `Hosted::texture` is a once-cell).
+        if par_textures() {
+            let mut unmade: Vec<&std::sync::Arc<Hosted>> = Vec::new();
+            for op in &ops {
+                match op {
+                    Op::Upload { into, .. } => unmade.push(into),
+                    Op::Copy { from, into, .. } => {
+                        unmade.push(from);
+                        unmade.push(into);
+                    }
+                    Op::Shows { .. } => {}
+                }
+            }
+            unmade.retain(|h| h.made().is_none());
+            unmade.sort_unstable_by_key(|h| std::sync::Arc::as_ptr(h) as usize);
+            unmade.dedup_by_key(|h| std::sync::Arc::as_ptr(h) as usize);
+            if unmade.len() >= 2 {
+                par_each(&unmade, |h| {
+                    let _ = h.texture(crate::texevents::Maker::Drain);
+                });
+            }
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
@@ -7268,13 +7480,20 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        // `seen`'s index by texture (a submission can carry thousands of
+        // ops: a search through `seen` for each was quadratic).
+        type Index = std::collections::HashMap<usize, usize>;
+        fn find(seen: &mut Vec<Seen>, index: &mut Index, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
                 return Some(i);
             }
+            let made_at = std::time::Instant::now();
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            MIP_PARTS[1].fetch_add(made_at.elapsed().as_micros() as u64, Ordering::Relaxed);
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
+            index.insert(key, seen.len() - 1);
             Some(seen.len() - 1)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
@@ -7283,12 +7502,16 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let sending = std::time::Instant::now();
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        MIP_PARTS[0].store(sending.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let recording = std::time::Instant::now();
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut index: Index = Index::with_capacity(ops.len());
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -7301,7 +7524,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut index, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7321,7 +7544,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut index, from), find(&mut seen, &mut index, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -7344,7 +7567,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut index, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -7365,6 +7588,7 @@ impl Host {
                 Ok(())
             })()
         };
+        MIP_PARTS[2].store(recording.elapsed().as_micros() as u64, Ordering::Relaxed);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -7389,6 +7613,8 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        let remaking = std::time::Instant::now();
+        let _remade = Remade(remaking);
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
@@ -9217,6 +9443,130 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
+    /// The swap chain's queue when it is the present queue of its own
+    /// (`LARP_PRESENT_QUEUE`).
+    pub(crate) fn present_queue(&self) -> Option<&ID3D12CommandQueue> {
+        if self.present_queue_used.load(Ordering::Acquire) { self.present_queue.as_ref() } else { None }
+    }
+
+    /// The present queue runs nothing sent to it from here on before the
+    /// graphics queue has run everything sent to it so far.
+    pub(crate) fn present_behind_graphics(&self) {
+        let Some(present) = self.present_queue() else { return };
+        let _held = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let value = self.present_after_graphics_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: our queues and fence.
+        let put = unsafe {
+            self.queues[crate::queues::GRAPHICS]
+                .Signal(&self.present_after_graphics, value)
+                .and_then(|()| present.Wait(&self.present_after_graphics, value))
+        };
+        if let Err(e) = put {
+            fail(format_args!("the present queue could not be put behind the graphics queue ({e})"));
+        }
+    }
+
+    /// The graphics queue runs nothing sent to it from here on before the
+    /// present queue has run everything sent to it so far.
+    pub(crate) fn graphics_behind_present(&self) {
+        let Some(present) = self.present_queue() else { return };
+        let _held = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let value = self.present_signals_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: our queues and fence.
+        let put = unsafe {
+            present
+                .Signal(&self.present_signals, value)
+                .and_then(|()| self.queues[crate::queues::GRAPHICS].Wait(&self.present_signals, value))
+        };
+        if let Err(e) = put {
+            fail(format_args!("the graphics queue could not be put behind the present queue ({e})"));
+        }
+    }
+
+    /// On the present queue: `from` (ours, in the common state) copied into
+    /// `back`, the swap chain's buffer, both left as they were.
+    fn present_copy(
+        &self,
+        lists: &mut Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+        from: &ID3D12Resource,
+        back: &ID3D12Resource,
+    ) {
+        let Some(present) = self.present_queue() else { return };
+        // SAFETY: a plain query.
+        let finished = unsafe { self.present_signals.GetCompletedValue() };
+        let index = match lists.iter().position(|l| l.2 <= finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)> {
+                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        list.Close()?;
+                        Ok((allocator, list, 0))
+                    })()
+                };
+                match made {
+                    Ok(l) => {
+                        lists.push(l);
+                        lists.len() - 1
+                    }
+                    Err(e) => {
+                        fail(format_args!("present queue: no list for the picture's copy ({e})"));
+                    }
+                }
+            }
+        };
+        let _held = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let value = self.present_signals_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        let (allocator, list, sent) = &mut lists[index];
+        // SAFETY: the list's last run has finished; live textures; our queue
+        // and fence.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                allocator.Reset()?;
+                list.Reset(&*allocator, None)?;
+                list.ResourceBarrier(&[
+                    transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(from, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                list.CopyResource(back, from);
+                list.ResourceBarrier(&[
+                    transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                list.Close()?;
+                present.ExecuteCommandLists(&[Some(list.cast()?)]);
+                present.Signal(&self.present_signals, value)
+            })()
+        };
+        if let Err(e) = ran {
+            fail(format_args!("present queue: the picture's copy did not run ({e})"));
+        }
+        *sent = value;
+    }
+
+    /// Waits (at most two seconds) until the present queue has run
+    /// everything sent to it.
+    pub(crate) fn present_queue_idle(&self) {
+        let Some(present) = self.present_queue() else { return };
+        let value = {
+            let _held = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let value = self.present_signals_sent.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: our queue and fence.
+            if unsafe { present.Signal(&self.present_signals, value) }.is_err() {
+                return;
+            }
+            value
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: a plain query.
+        while unsafe { self.present_signals.GetCompletedValue() } < value && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -9672,23 +10022,74 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        // (`LARP_COPIES_ON_GRAPHICS`) The first submission to the compute
+        // queue goes behind every graphics submission signalled so far,
+        // behind which every copy sent on the graphics queue ran; copies go
+        // to the copy queue from then on.
+        if queue == crate::queues::COMPUTE
+            && !COMPUTE_SEEN.swap(true, Ordering::Relaxed)
+            && GFX_COPIES_EVER.load(Ordering::Relaxed)
+        {
+            let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+            self.order(crate::queues::COMPUTE, value, crate::queues::WHY_SETUP);
+            tracing::info!(value, "copies: the compute queue is used; copies go to the copy queue from here");
+        }
+        COPIES_ON_GFX_NOW.with(|c| {
+            c.set(queue == crate::queues::GRAPHICS && !COMPUTE_SEEN.load(Ordering::Relaxed) && copies_on_graphics())
+        });
+        let small_t0 = std::time::Instant::now();
+        let (small_t1, small_t2);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
+            small_t1 = std::time::Instant::now();
+            small_t2 = small_t1;
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
             }
+            small_t1 = std::time::Instant::now();
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
             // them where they are sent ([`Host::behind_copies`]).
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+            small_t2 = std::time::Instant::now();
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        COPIES_ON_GFX_NOW.with(|c| c.set(false));
+        // The copies put on the graphics queue run first of the
+        // submission's lists, in the same call.
+        let ahead = GFX_COPY_LISTS.with_borrow_mut(std::mem::take);
+        if !ahead.is_empty() {
+            let k = ahead.len();
+            lists.splice(0..0, ahead.into_iter().map(Some));
+            for end in &mut ends {
+                *end += k;
+            }
+            #[cfg(feature = "diagnostics")]
+            for first in &mut firsts {
+                *first += k;
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(first) = firsts.first_mut() {
+                *first = 0;
+            }
+        }
+        if small_t0.elapsed().as_millis() >= 20 && slow_ms_set() {
+            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+            tracing::info!(
+                "slow small_send: {:.1} ms: owned sends {:.1} (batched {}), fed heap {:.1}, sparse {:.1}",
+                small_t0.elapsed().as_secs_f64() * 1000.0,
+                ms(small_t0, small_t1),
+                crate::perf_flags::opt_copy_batch(),
+                ms(small_t1, small_t2),
+                small_t2.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -12723,6 +13124,14 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// (`LARP_PRESENT_QUEUE`) The title's picture is put together here on
+    /// the graphics queue, and copied into the back buffer on the present
+    /// queue, the only queue that writes the swap chain's buffers: its
+    /// texture, size and format.
+    staging: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
+    /// The present queue's lists for that copy, each with the value of
+    /// `present_signals` behind its last run.
+    present_lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -12890,6 +13299,7 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        larp_core::frames::presented();
         if let Some(before) = self.presented.replace(now) {
             let elapsed = now - before;
             self.intervals.push(elapsed.as_micros().min(u128::from(u32::MAX)) as u32);
@@ -13329,6 +13739,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            self.present_queue_idle();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -13370,8 +13781,38 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(swap_back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
+            };
+            // With a present queue the picture is made in ours, not in the
+            // back buffer ([`Presenter::staging`]).
+            let staged = self.present_queue().is_some();
+            let back = if staged {
+                let fits = p.staging.as_ref().is_some_and(|s| (s.1, s.2, s.3) == (width, height, format));
+                if !fits {
+                    p.staging = None;
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    };
+                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let mut made: Option<ID3D12Resource> = None;
+                    if let Err(e) = self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) {
+                        tracing::warn!(error = %e, "present queue: no texture for the title's picture");
+                        return None;
+                    }
+                    p.staging = Some((made?, width, height, format));
+                }
+                p.staging.as_ref()?.0.clone()
+            } else {
+                swap_back.clone()
             };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -13452,6 +13893,9 @@ impl Host {
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
+            // The back buffer is the present queue's until what it was told
+            // to do with it has run.
+            self.graphics_behind_present();
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -13477,6 +13921,12 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                }
+                // The picture was made on the graphics queue: into the back
+                // buffer on the present queue, behind it.
+                if staged {
+                    self.present_behind_graphics();
+                    self.present_copy(&mut p.present_lists, &back, &swap_back);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {
@@ -13562,13 +14012,17 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
+                    self.present_queue_used.store(self.present_queue.is_some(), Ordering::Release);
                     factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .CreateSwapChainForHwnd(self.present_queue.as_ref().unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => {
+                    self.present_queue_used.store(self.present_queue.is_some(), Ordering::Release);
+                    factory
+                        .CreateSwapChainForHwnd(self.present_queue.as_ref().unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -13626,6 +14080,8 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                staging: None,
+                present_lists: Vec::new(),
             })
         }
     }
@@ -14639,3 +15095,166 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+
+/// [`Host::texture_send`]'s parts, said when it takes 20 ms or more
+/// (`LARP_SLOW_SUBMIT_MS` set): mip handles, the drain (of it the textures
+/// made there), and the rest (flips, lingers).
+/// `LARP_PRESENT_QUEUE` (off unless set, and not `0`): the swap chain presents on a
+/// queue of its own ([`Host::present_queue`]). Read once, at the start.
+fn present_queue_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PRESENT_QUEUE").map_or(false, |v| v.trim() != "0"))
+}
+
+fn slow_ms_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SLOW_SUBMIT_MS").is_some())
+}
+static TEXTURE_MAKE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TS_TAKE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TS_MIRROR_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TS_MIPLOOK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`Host::small_and_heap_send`]'s parts, said when it takes 20 ms or more
+/// (`LARP_SLOW_SUBMIT_MS`): pieces taken, owned sends, fed heap taken,
+/// copies listed, copies sent, retired, readback (the rest).
+struct SmallParts {
+    t0: std::time::Instant,
+    marks: [Option<std::time::Instant>; 6],
+    n: [usize; 4],
+}
+impl SmallParts {
+    fn new() -> Self {
+        Self { t0: std::time::Instant::now(), marks: [None; 6], n: [0; 4] }
+    }
+    fn at(&mut self, i: usize) {
+        self.marks[i] = Some(std::time::Instant::now());
+    }
+}
+impl Drop for SmallParts {
+    fn drop(&mut self) {
+        if self.t0.elapsed().as_millis() < 20 || !slow_ms_set() {
+            return;
+        }
+        let mut last = self.t0;
+        let mut ms = [0.0f64; 7];
+        for (i, m) in self.marks.iter().enumerate() {
+            if let Some(m) = m {
+                ms[i] = (*m - last).as_secs_f64() * 1000.0;
+                last = *m;
+            }
+        }
+        ms[6] = last.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            "slow small_and_heap_send: {:.1} ms: pieces taken {:.1} ({}), owned sends {:.1} ({} up, {} readback), fed heap taken {:.1} ({}), listed {:.1}, copies sent {:.1}, retired {:.1}, readback and rest {:.1}",
+            self.t0.elapsed().as_secs_f64() * 1000.0,
+            ms[0], self.n[0], ms[1], self.n[1], self.n[3], ms[2], self.n[2], ms[3], ms[4], ms[5], ms[6],
+        );
+    }
+}
+/// The mip handles' part: graphics sent first, textures made, list recorded
+/// and sent (of it the textures made), slots made again.
+static MIP_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+struct Remade(std::time::Instant);
+impl Drop for Remade {
+    fn drop(&mut self) {
+        MIP_PARTS[3].store(self.0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+/// Mirrors, unbinds, mip ops of the last texture_send.
+static TS_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+struct TextureSendTimes {
+    t0: std::time::Instant,
+    t1: std::time::Instant,
+    t2: std::time::Instant,
+    n_up: usize,
+}
+impl Drop for TextureSendTimes {
+    fn drop(&mut self) {
+        crate::texevents::WAIT_TIMED.with(|t| t.set(false));
+        let total = self.t0.elapsed();
+        if total.as_millis() >= 20 && std::env::var_os("LARP_SLOW_SUBMIT_MS").is_some() {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            tracing::info!(
+                "slow texture_send: {:.1} ms: mip handles {:.1} (look {:.1}, {} ops; graphics sent first {:.1}, list {:.1} of it textures made {:.1}, slots remade {:.1}), drain {:.1} (take {:.1}; {} uploads, textures made {:.1}; {} mirrors {:.1}; {} unbinds), flips and lingers {:.1}; registry lock waited {} times, {:.1} ms; makings: stripe {:.1}, hold {:.1}, view {:.1}, keep {:.1}",
+                ms(total),
+                ms(self.t1 - self.t0),
+                TS_MIPLOOK_US.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                TS_COUNTS[2].swap(0, Ordering::Relaxed),
+                MIP_PARTS[0].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                MIP_PARTS[2].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                MIP_PARTS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                MIP_PARTS[3].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                ms(self.t2 - self.t1),
+                TS_TAKE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                self.n_up,
+                TEXTURE_MAKE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                {
+                    let c = TS_COUNTS[0].swap(0, Ordering::Relaxed);
+                    format!("{} of {}", c & 0xffff_ffff, c >> 32)
+                },
+                TS_MIRROR_US.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                TS_COUNTS[1].swap(0, Ordering::Relaxed),
+                ms(self.t2.elapsed()),
+                crate::texevents::WAIT_N.swap(0, Ordering::Relaxed),
+                crate::texevents::WAIT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                crate::texevents::PART_US[0].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                crate::texevents::PART_US[1].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                crate::texevents::PART_US[2].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                crate::texevents::PART_US[3].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+            );
+        } else {
+            crate::texevents::WAIT_N.store(0, Ordering::Relaxed);
+            for p in &MIP_PARTS {
+                p.store(0, Ordering::Relaxed);
+            }
+            crate::texevents::WAIT_US.store(0, Ordering::Relaxed);
+            for p in &crate::texevents::PART_US {
+                p.store(0, Ordering::Relaxed);
+            }
+            TEXTURE_MAKE_US.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+
+/// `LARP_PAR_TEXTURES` (`0` off): a submission's texture work that does not
+/// depend on order is spread over threads: the slots a drain makes again,
+/// and the textures the mip handles' copies need made.
+fn par_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_PAR_TEXTURES").is_some_and(|v| v != "0");
+        tracing::info!(on, "perf: a submission's texture work on several threads (LARP_PAR_TEXTURES)");
+        on
+    })
+}
+
+/// `LARP_MIRROR_DEDUP` (on unless `0`): a drain makes each slot once.
+fn mirror_dedup() -> bool {
+    crate::live::MIRROR_DEDUP.on()
+}
+
+/// Fewer slots than this are made on the submitting thread.
+const PAR_MIN_MIRRORS: usize = 256;
+
+/// `f` for each item, over up to 8 scoped threads (the caller's one of them).
+fn par_each<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 3).clamp(2, 8).min(items.len());
+    if threads <= 1 {
+        items.iter().for_each(&f);
+        return;
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut parts = items.chunks(chunk);
+        let mine = parts.next();
+        for part in parts {
+            let f = &f;
+            scope.spawn(move || part.iter().for_each(f));
+        }
+        if let Some(part) = mine {
+            part.iter().for_each(&f);
+        }
+    });
+}

@@ -244,6 +244,20 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// The milliseconds without a new frame after which the stall is said:
+/// `LARP_STALL_MS` (for hitches under a second; 100 at least), else
+/// [`after_s`]. The second report (and the stacks) stay at three times
+/// [`after_s`].
+fn after_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_STALL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(after_s() * 1000, |ms| ms.max(100))
+    })
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -267,10 +281,11 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                let ms = since.elapsed().as_millis() as u64;
+                let s = ms / 1000;
+                if (said == 0 && ms >= after_ms()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
-                    say(&format!("no frame begun for {s} s (frame {frame})"));
+                    say(&format!("no frame begun for {ms} ms (frame {frame})"));
                     if said == 2 {
                         stacks("still no frame");
                     }

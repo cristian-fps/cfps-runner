@@ -91,6 +91,9 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Since when every piece is free (`LARP_HEAP_SPARES`: an empty heap of the PC's memory
+    /// goes only after [`IDLE`] unused).
+    empty_since: Option<std::time::Instant>,
 }
 
 impl Heap {
@@ -160,12 +163,37 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
             return None;
         }
     }
+    let began = std::time::Instant::now();
+    let Some(heap) = make_heap(device, kind) else {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    made_note(kind, began.elapsed());
+    let mut free = BTreeMap::new();
+    if HEAP > len {
+        free.insert(len, HEAP - len);
+    }
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    let number = install(pool, made);
+    Some((heap, number, 0))
+}
+
+/// A heap of `kind` made and counted, or `None`.
+fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -185,26 +213,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
+    Some(heap)
+}
+
+/// Puts `made` in a free number of `pool`'s table, which it returns.
+fn install(pool: &mut Pool, made: Heap) -> usize {
+    match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
             i
@@ -213,8 +231,43 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.push(Some(made));
             pool.heaps.len() - 1
         }
-    };
-    Some((heap, number, 0))
+    }
+}
+
+/// With `LARP_HEAP_SPARES` on, an empty heap of the PC's memory (upload, read-back, shared) is
+/// released only once it has stayed empty this long, one always kept: the buffers a frame
+/// takes and gives back by the hundred filled and emptied heaps every frame, and each released
+/// was made again by a later frame, a driver call of 128 MiB on the asker's thread (tens of
+/// milliseconds, some 200 a half minute measured). Kept, later frames cut from them. The
+/// card's heaps keep the rule of one spare (its memory is short).
+const IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most empty heaps of a kind kept waiting out [`IDLE`] (2 GiB of the PC's memory).
+const MOST_IDLE: usize = 16;
+
+/// Heaps made by a take that found no room (on the asker's thread, which waits for the
+/// driver) [0], their time in microseconds [2], heaps released [4] ([1], [3] unused). Said
+/// every 30 s while heaps are made.
+static MADE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static MADE_SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn made_note(kind: Kind, took: std::time::Duration) {
+    MADE[0].fetch_add(1, Ordering::Relaxed);
+    MADE[2].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    if took.as_millis() >= 20 {
+        tracing::info!(kind = kind as usize, ms = took.as_millis() as u64, "a heap of placed buffers was made where a buffer was asked for, and took long");
+    }
+    let mut said = MADE_SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if said.is_none_or(|t| now - t >= std::time::Duration::from_secs(30)) {
+        *said = Some(now);
+        let n = |k: usize| MADE[k].swap(0, Ordering::Relaxed);
+        let (made, made_us, gone) = (n(0), n(2), n(4));
+        tracing::info!(
+            "heaps of placed buffers (LARP_HEAP_SPARES {}), since the last line: made {made} ({:.0} ms), released {gone}",
+            if crate::live::HEAP_SPARES.on() { "on" } else { "off" },
+            made_us as f64 / 1000.0,
+        );
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -244,11 +297,30 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
+        let emptied = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        if kind != Kind::Card as usize && crate::live::HEAP_SPARES.on() {
+            // Emptied now: it waits ([`IDLE`]). Released instead: one empty heap that has
+            // waited it out, or the oldest empty if more than [`MOST_IDLE`] wait. One empty
+            // heap is always kept.
+            let now = std::time::Instant::now();
+            if emptied && let Some(h) = pool.heaps[heap].as_mut() {
+                h.empty_since.get_or_insert(now);
+            }
+            let empties: Vec<(usize, std::time::Instant)> = pool
+                .heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or(now))))
+                .collect();
+            let oldest = empties.iter().min_by_key(|&&(_, t)| t).copied();
+            match oldest {
+                Some((i, t)) if empties.len() > 1 && (now - t >= IDLE || empties.len() > MOST_IDLE) => pool.heaps[i].take(),
+                _ => None,
+            }
         } else {
-            None
+            let other_empty =
+                || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+            if emptied && other_empty() { pool.heaps[heap].take() } else { None }
         }
     };
     // Dropped outside the lock: the host's release of the heap.
@@ -256,6 +328,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
 }

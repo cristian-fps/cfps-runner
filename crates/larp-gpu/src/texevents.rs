@@ -788,8 +788,109 @@ impl Registry {
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
+/// Diagnostics (`LARP_SLOW_SUBMIT_MS`): microseconds a thread that set
+/// [`WAIT_TIMED`] (the drain, `crate::host`) waited for the registry's locks.
+pub(crate) static WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WAIT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    pub(crate) static WAIT_TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostics: microseconds of a timed thread's slot makings by part
+/// (stripe lock, registry hold, view made, kept resource).
+pub(crate) static PART_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+pub(crate) fn timed<R>(part: usize, f: impl FnOnce() -> R) -> R {
+    let held = HELD_ON.with(|h| h.get());
+    if !held && !WAIT_TIMED.with(|t| t.get()) {
+        return f();
+    }
+    let t0 = std::time::Instant::now();
+    let r = f();
+    let us = t0.elapsed().as_micros() as u64;
+    if WAIT_TIMED.with(|t| t.get()) {
+        PART_US[part].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    }
+    if held {
+        HELD_PARTS.with(|p| p[part].set(p[part].get() + us));
+    }
+    r
+}
+
+/// The kind of view the making on this thread makes (said with a long hold).
+pub(crate) fn held_kind(kind: &'static str) {
+    HELD_KIND.with(|k| k.set(kind));
+}
+
+thread_local! {
+    static HELD_KIND: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static HELD_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HELD_PARTS: [std::cell::Cell<u64>; 6] = const { [const { std::cell::Cell::new(0) }; 6] };
+}
+
+fn slow_said() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SLOW_SUBMIT_MS").is_some())
+}
+
+/// Diagnostics (`LARP_SLOW_SUBMIT_MS`): a slot making that holds its
+/// stripe lock 4 ms or more is said, with its parts.
+pub(crate) struct HeldTimer {
+    t0: Option<std::time::Instant>,
+    by: String,
+    index: u32,
+}
+
+impl HeldTimer {
+    pub(crate) fn new(by: std::fmt::Arguments<'_>, index: u32) -> Self {
+        if !slow_said() {
+            return Self { t0: None, by: String::new(), index };
+        }
+        HELD_ON.with(|h| h.set(true));
+        HELD_PARTS.with(|p| p.iter().for_each(|c| c.set(0)));
+        Self { t0: Some(std::time::Instant::now()), by: by.to_string(), index }
+    }
+}
+
+impl Drop for HeldTimer {
+    fn drop(&mut self) {
+        let Some(t0) = self.t0 else { return };
+        HELD_ON.with(|h| h.set(false));
+        let us = t0.elapsed().as_micros() as u64;
+        if us >= 4000 {
+            let p = HELD_PARTS.with(|p| [p[0].get(), p[1].get(), p[2].get(), p[3].get(), p[4].get(), p[5].get()]);
+            tracing::info!(
+                "slot making held its stripe {:.1} ms (by {}, {}, slot {}): hold {:.1}, view {:.1} (shadow found {:.1}, view on it {:.1}), keep {:.1}",
+                us as f64 / 1000.0,
+                self.by,
+                HELD_KIND.with(|k| k.replace("")),
+                self.index,
+                p[1] as f64 / 1000.0,
+                p[2] as f64 / 1000.0,
+                p[4] as f64 / 1000.0,
+                p[5] as f64 / 1000.0,
+                p[3] as f64 / 1000.0,
+            );
+        }
+    }
+}
+
+fn timed_lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    if WAIT_TIMED.with(|t| t.get()) {
+        if let Ok(g) = m.try_lock() {
+            return g;
+        }
+        let t0 = std::time::Instant::now();
+        let g = m.lock().unwrap_or_else(|e| e.into_inner());
+        WAIT_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        WAIT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return g;
+    }
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = timed_lock(&REGISTRY);
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -1764,7 +1865,7 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    timed_lock(&HELD)
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2444,7 +2545,7 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    FREED.lock().unwrap_or_else(|e| e.into_inner())
+    timed_lock(&FREED)
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
