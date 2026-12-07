@@ -933,6 +933,9 @@ struct Presenting {
     /// numbered `set`, this the other.
     pictures_alt: Option<Arc<Pictures>>,
     set: u8,
+    /// Our fence's value behind the last generation of each set (0: none yet): what a
+    /// picture of that set shown on the present queue waits for, not the newest one.
+    made_at: [u64; 2],
     /// The time from the title's present until the card has made the
     /// frame's first generated picture (smoothed), and the measuring of
     /// the last frame's: our fence's value behind it and the present.
@@ -995,6 +998,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             pictures_alt: None,
             set: 0,
+            made_at: [0; 2],
             lead: Duration::ZERO,
             measuring: None,
             last: None,
@@ -1079,7 +1083,13 @@ impl Presenting {
     /// behind every list of ours sent to the graphics queue so far (the
     /// pictures it reads are made there), and nothing else of the
     /// graphics queue's, so the title's next frame does not hold it.
-    fn run_present(&mut self, host: &Host, present: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run_present(
+        &mut self,
+        host: &Host,
+        present: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        behind: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.present_fence.GetCompletedValue() };
         self.present_retiring.retain(|(value, _)| *value > finished);
@@ -1109,7 +1119,7 @@ impl Presenting {
             }
         };
         let value = self.present_sent + 1;
-        let (fence, behind) = (&self.fence, self.sent);
+        let fence = &self.fence;
         let own = &mut self.present_lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs; our queue and
@@ -1202,7 +1212,14 @@ impl Presenting {
             }
         };
         let ran = match &present_queue {
-            Some(queue) => self.run_present(host, queue, record),
+            Some(queue) => {
+                // The set's own generation, not a later set's (`made_at`).
+                let behind = match self.made_at[usize::from(set & 1)] {
+                    0 => self.sent,
+                    v => v.min(self.sent),
+                };
+                self.run_present(host, queue, behind, record)
+            }
             None => self.run(host, record),
         };
         if let Some(panel) = panel {
@@ -1938,6 +1955,9 @@ pub(crate) fn present(
         }
         Some(None) => p.refused = Some(wanted),
         None => {}
+    }
+    if ran {
+        p.made_at[usize::from(p.set & 1)] = p.sent;
     }
     if !ran {
         // Nothing of ours ran: the caller's copy shows the frame.
