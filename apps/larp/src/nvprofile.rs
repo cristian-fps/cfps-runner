@@ -83,6 +83,29 @@ fn zeroed<T>() -> Box<T> {
     unsafe { Box::new(std::mem::zeroed()) }
 }
 
+/// This program's own executable name (`larp-1.1.8-rtx3080-pq2.exe` when renamed), `larp.exe`
+/// if it cannot be read: the driver's profiles go by executable name, so the heap is asked
+/// of, and set for, this one.
+pub fn own_exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "larp.exe".to_owned())
+}
+
+/// What a device removal says about the shader heap as read at the start: the fix, for
+/// `exe`, when the heap is the driver's default 512 MiB (or below 1024); nothing without an
+/// NVIDIA driver or with the heap set.
+pub fn heap_hint(exe: &str, read: Option<Option<u32>>) -> Option<String> {
+    match read {
+        Some(mb) if mb.is_none_or(|mb| mb < 1024) => Some(format!(
+            "NVIDIA's shader heap for {exe} is {} MiB: run `{exe} nv-profile --mb 2048` as Administrator",
+            mb.unwrap_or(512)
+        )),
+        _ => None,
+    }
+}
+
 pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
@@ -391,4 +414,19 @@ pub fn remove() -> Result<()> {
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heap_hint;
+
+    #[test]
+    fn heap_hint_names_the_exe_only_at_the_default() {
+        let hint = heap_hint("larp-1.1.8-rtx3080-pq2.exe", Some(None)).unwrap();
+        assert!(hint.contains("is 512 MiB") && hint.contains("`larp-1.1.8-rtx3080-pq2.exe nv-profile --mb 2048`"));
+        assert!(heap_hint("x.exe", Some(Some(512))).is_some());
+        assert_eq!(heap_hint("x.exe", Some(Some(2048))), None);
+        assert_eq!(heap_hint("x.exe", Some(Some(1024))), None);
+        assert_eq!(heap_hint("x.exe", None), None);
+    }
 }

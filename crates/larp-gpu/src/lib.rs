@@ -142,6 +142,12 @@ pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
+/// What a device removal with no list in flight says about NVIDIA's shader heap (the fix, by
+/// the runner's own executable name), set at the start when the heap is the driver's default.
+pub fn shader_heap_hint(text: String) {
+    host::set_shader_heap_hint(text);
+}
+
 pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
     let _zone = if unmap {
         larp_tracy::zone!("title memory: unmap a view")

@@ -657,7 +657,16 @@ mod prompt_style_tests {
 /// menu. Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
+    {
+        // By this program's own name (the driver's profiles go by it), and the fix for a
+        // device removal's line if the heap is the driver's default.
+        let own = crate::nvprofile::own_exe();
+        let read = crate::nvprofile::query_heap_mb(&own);
+        larp_hle::settings::shader_heap_is(read);
+        if let Some(hint) = crate::nvprofile::heap_hint(&own, read) {
+            larp_hle::shader_heap_hint(hint);
+        }
+    }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();

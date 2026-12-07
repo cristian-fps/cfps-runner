@@ -14,14 +14,13 @@ pub fn check() {
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
+    // By this program's own name: the driver's profiles go by executable name, and a renamed
+    // runner is not `larp.exe`.
+    let own = crate::nvprofile::own_exe();
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_fix", &[&own]));
         }
     }
 

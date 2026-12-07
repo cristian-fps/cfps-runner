@@ -2963,6 +2963,19 @@ fn aftermath_wanted() -> bool {
     false
 }
 
+/// The shader heap's fix for a device removal's line ([`set_shader_heap_hint`]).
+static SHADER_HEAP_HINT: OnceLock<String> = OnceLock::new();
+
+/// Set at the start when NVIDIA's shader heap is the driver's default (`crate::shader_heap_hint`).
+pub(crate) fn set_shader_heap_hint(text: String) {
+    let _ = SHADER_HEAP_HINT.set(text);
+}
+
+/// `; <the fix>` if the shader heap was the default at the start, else nothing.
+fn heap_hint() -> String {
+    SHADER_HEAP_HINT.get().map(|h| format!("; {h}")).unwrap_or_default()
+}
+
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -10452,6 +10465,7 @@ impl Host {
                         "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 records the command \
                          each list stopped at and the faulting address)",
                     );
+                    text.push_str(&heap_hint());
                     return text;
                 }
                 Err(e) => {
@@ -10477,8 +10491,9 @@ impl Host {
             if progress.is_empty() && fault_va.is_none() {
                 text.push_str(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                     lists (on NVIDIA check the shader heap: <this exe> nv-profile)",
                 );
+                text.push_str(&heap_hint());
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
