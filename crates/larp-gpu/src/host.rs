@@ -13751,7 +13751,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                // Frame generation's lists may still name the buffers: tried again next frame.
+                tracing::warn!(frame, "swap chain: buffers not made again yet, frame generation's lists still run");
+                return None;
+            }
             self.present_queue_idle();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.

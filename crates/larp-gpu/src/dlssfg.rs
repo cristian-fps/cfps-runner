@@ -1265,8 +1265,9 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals): whether they all have.
+    #[must_use]
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
@@ -1276,6 +1277,8 @@ impl Presenting {
         while unsafe { self.present_fence.GetCompletedValue() } < self.present_sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+        // SAFETY: our fences.
+        unsafe { self.fence.GetCompletedValue() >= self.sent && self.present_fence.GetCompletedValue() >= self.present_sent }
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1593,7 +1596,12 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            if !p.wait() {
+                // Lists of ours may still name its pictures, panels and allocators: kept
+                // for the run rather than released under the card.
+                tracing::warn!("frame generation: off while lists of ours had not run after 2 s; their objects are kept");
+                std::mem::forget(p);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -1993,15 +2001,18 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// False if a list of ours had not run after 2 s: the buffers are not to be
+/// made again yet.
+#[must_use]
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    p.wait()
 }
 
 /// Whether the steps between shown pictures start when the card has made
