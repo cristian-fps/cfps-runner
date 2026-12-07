@@ -523,8 +523,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`CARRIED`]
+    if CARRIED.contains(&h) {
+        f.u64(8);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
+
+/// Programs whose translation the port of larpcity/larp@3782be1 changed with no entry of
+/// theirs changing (and those whose entry did, to be sure): their keys differ from what the
+/// translator before it cached, where `larp-gpu`'s `shader_carry` keeps its identity.
+const CARRIED: &[u64] = include!("by_hash/carried.rs");
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
