@@ -165,8 +165,12 @@ impl Pending {
         // [`drawn`]): made and kept as one of the world's load, so its first
         // draw does not make it again from its blob in the world.
         let world = self.world.load(Ordering::Relaxed) || drawn::kept(&self.key);
+        // A quad mask variant is kept once made (below), so it is made, not
+        // only blobbed, while the title is held (larpcity/larp#1640).
+        let quad = self.base.is_some();
         let warming = !self.computes()
             && !world
+            && !quad
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && !super::blobs::precompile();
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -193,7 +197,12 @@ impl Pending {
         if kept_world {
             WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || kept_world || {
+        // A quad mask variant is kept once made, as a compute pipeline is: the
+        // runs list a few hundred (`super::created::note_quad`) and make them
+        // while the title is held; released there, each was made again at its
+        // first draw, and drawn whole with its base pipeline until then
+        // ([`ready`]), which shows (dithered clouds flickering).
+        let keep = made.is_none() || compute || kept_world || quad || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -364,6 +373,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.base.is_some() && !p.lasting() && !quad_variant_waits() {
+            // A quad mask variant that is not lasting is not waited for: its
+            // draw has the base pipeline meanwhile (`draw::State::quad_pipeline`),
+            // where a wait made it on the title's thread with the whole frame
+            // held (up to 2.7 s in one run at sea; larpcity/larp#1640). A
+            // lasting one bakes into a target kept across frames, where the
+            // pixels the mask leaves out would stay: it keeps the wait.
+            return p.made.get()?.as_ref();
+        }
         if !p.lasting()
             && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
@@ -385,6 +403,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a draw waits for its quad mask variant being made,
+/// `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour).
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
