@@ -2051,7 +2051,9 @@ fn shown_pace() {
     tracing::info!(
         "frame generation pacing: {} pictures shown for {} title frames, between them median {:.1} ms, 95th {:.1}, 99th {:.1}, longest {:.1}; change from one to the next median {:.1}, 95th {:.1}, largest {:.1}; dropped {}, late {}",
         gaps.len() + 1,
-        title - p.title,
+        // `report` takes these counters back to zero: since then, a count may be below the
+        // last one seen here.
+        title.saturating_sub(p.title),
         at(&gaps, 0.5),
         at(&gaps, 0.95),
         at(&gaps, 0.99),
@@ -2059,8 +2061,8 @@ fn shown_pace() {
         at(&changes, 0.5),
         at(&changes, 0.95),
         changes.last().copied().unwrap_or(0.0),
-        dropped - p.dropped,
-        late - p.late,
+        dropped.saturating_sub(p.dropped),
+        late.saturating_sub(p.late),
     );
     gaps.clear();
     p.gaps = gaps;

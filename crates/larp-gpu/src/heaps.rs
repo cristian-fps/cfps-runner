@@ -298,23 +298,30 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let emptied = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        // Every heap emptied is dated, the switch on or off, so that one emptied with it off
+        // does not count as emptied just now once it is turned on.
+        let now = std::time::Instant::now();
+        if emptied && let Some(h) = pool.heaps[heap].as_mut() {
+            h.empty_since.get_or_insert(now);
+        }
         if kind != Kind::Card as usize && crate::live::HEAP_SPARES.on() {
-            // Emptied now: it waits ([`IDLE`]). Released instead: one empty heap that has
-            // waited it out, or the oldest empty if more than [`MOST_IDLE`] wait. One empty
-            // heap is always kept.
-            let now = std::time::Instant::now();
-            if emptied && let Some(h) = pool.heaps[heap].as_mut() {
-                h.empty_since.get_or_insert(now);
+            // Emptied now: it waits ([`IDLE`]). Released instead: the empty heap that has
+            // waited longest once it has waited it out, or once more than [`MOST_IDLE`] wait.
+            // One empty heap is always kept. One pass, no allocation (a frame gives pieces back
+            // by the hundred).
+            let mut empties = 0usize;
+            let mut oldest: Option<(usize, std::time::Instant)> = None;
+            for (i, h) in pool.heaps.iter().enumerate() {
+                if let Some(h) = h.as_ref().filter(|h| h.empty()) {
+                    empties += 1;
+                    let t = h.empty_since.unwrap_or(now);
+                    if oldest.is_none_or(|(_, o)| t < o) {
+                        oldest = Some((i, t));
+                    }
+                }
             }
-            let empties: Vec<(usize, std::time::Instant)> = pool
-                .heaps
-                .iter()
-                .enumerate()
-                .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or(now))))
-                .collect();
-            let oldest = empties.iter().min_by_key(|&&(_, t)| t).copied();
             match oldest {
-                Some((i, t)) if empties.len() > 1 && (now - t >= IDLE || empties.len() > MOST_IDLE) => pool.heaps[i].take(),
+                Some((i, t)) if empties > 1 && (now - t >= IDLE || empties > MOST_IDLE) => pool.heaps[i].take(),
                 _ => None,
             }
         } else {

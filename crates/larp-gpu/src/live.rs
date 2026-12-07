@@ -25,8 +25,11 @@ impl Switch {
         match self.state.load(Relaxed) {
             UNREAD => {
                 let on = parse(std::env::var_os(self.var).as_deref().and_then(|v| v.to_str()), self.default);
-                self.state.store(u8::from(on), Relaxed);
-                on
+                // Only if still unread: a live change ([`set`]) made meanwhile wins.
+                match self.state.compare_exchange(UNREAD, u8::from(on), Relaxed, Relaxed) {
+                    Ok(_) => on,
+                    Err(now) => now == 1,
+                }
             }
             s => s == 1,
         }

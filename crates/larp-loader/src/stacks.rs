@@ -150,9 +150,9 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     if status != 0 || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    let Some((high, low)) = stack_bounds(info.teb) else {
+        return (frames, (0, 0));
+    };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
@@ -164,9 +164,10 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
+        let _suspending = SUSPENDING.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: suspends, reads and resumes a thread that is not this one;
         // nothing between suspend and resume allocates or takes a lock the
-        // thread could hold.
+        // thread could hold (`SUSPENDING` is taken before the suspend).
         unsafe {
             if SuspendThread(thread) == u32::MAX {
                 return;
@@ -233,13 +234,47 @@ const SAMPLE_BYTES: usize = 96 << 10;
 /// suspended, its stack copied and unwound after the resume. At the end, to stderr: the busy
 /// samples by thread, by leaf function (exclusive) and by every function on the stack
 /// (inclusive, once a sample), named with dbghelp where the module has symbols.
+/// Taken from just before a sampler suspends a thread until just after it resumes it, so that
+/// two samplers (CPU, stalls, a dump) never suspend each other while each waits to resume.
+static SUSPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A thread's stack base and limit, from its TEB's NT_TIB (+8 and +0x10), read through the
+/// kernel: the thread may be ending, its TEB gone, and a missing page fails instead of faulting.
+fn stack_bounds(teb: *const usize) -> Option<(usize, usize)> {
+    let mut bounds = [0usize; 2];
+    let mut read = 0usize;
+    // SAFETY: the kernel reads the other thread's memory into `bounds`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            teb.wrapping_add(1).cast(),
+            bounds.as_mut_ptr().cast(),
+            size_of::<[usize; 2]>(),
+            &mut read,
+        )
+    } != 0;
+    (ok && read == size_of::<[usize; 2]>()).then_some((bounds[0], bounds[1]))
+}
+
+/// The numbers of a `LARP_*_SAMPLE` variable: finite and not negative (others are dropped, and
+/// the default is used in their place).
+fn sample_numbers(spec: &str) -> Vec<Option<f64>> {
+    spec.split(',').map(|t| t.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)).collect()
+}
+
+/// An interval of `ms` milliseconds, at least 0.5 ms.
+fn interval_ms(ms: f64) -> std::time::Duration {
+    std::time::Duration::from_micros((ms.max(0.5) * 1000.0) as u64)
+}
+
 pub fn cpu_sample_on_schedule() {
     let Ok(spec) = std::env::var("LARP_CPU_SAMPLE") else {
         return;
     };
-    let v: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-    let (start, seconds) = (v.first().copied().unwrap_or(120.0), v.get(1).copied().unwrap_or(30.0));
-    let every = std::time::Duration::from_micros((v.get(2).copied().unwrap_or(2.0) * 1000.0) as u64);
+    let v = sample_numbers(&spec);
+    let n = |i: usize, default: f64| v.get(i).copied().flatten().unwrap_or(default);
+    let (start, seconds) = (n(0, 120.0), n(1, 30.0));
+    let every = interval_ms(n(2, 2.0));
     let began = std::time::Instant::now();
     let _ = std::thread::Builder::new().name("larp cpu sampler".into()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs_f64(start).saturating_sub(began.elapsed()));
@@ -395,12 +430,12 @@ fn sample_for(length: std::time::Duration, every: std::time::Duration) {
             if status != 0 || info.teb.is_null() {
                 continue;
             }
-            // SAFETY: the TEB's NT_TIB: stack base at +8, limit at +0x10.
-            let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+            let Some((high, low)) = stack_bounds(info.teb) else { continue };
             // SAFETY: zeroed is a valid CONTEXT.
             let mut context = Aligned(unsafe { std::mem::zeroed() });
             context.0.ContextFlags = CONTEXT_FULL_AMD64;
             let mut got = None;
+            let suspending = SUSPENDING.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: as `frames_of`: nothing between suspend and resume allocates or locks.
             unsafe {
                 if SuspendThread(t.handle) == u32::MAX {
@@ -417,6 +452,7 @@ fn sample_for(length: std::time::Duration, every: std::time::Duration) {
                 }
                 ResumeThread(t.handle);
             }
+            drop(suspending);
             let Some(len) = got else { continue };
             copy[len..].fill(0);
             frames.clear();
@@ -559,13 +595,13 @@ fn grab(handle: HANDLE, copy: &mut [u8], frames: &mut Vec<u64>) -> bool {
     if status != 0 || info.teb.is_null() {
         return false;
     }
-    // SAFETY: the TEB's NT_TIB: stack base at +8, limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    let Some((high, low)) = stack_bounds(info.teb) else { return false };
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;
     let mut got = None;
     let room = copy.len() - COPY_SLACK;
+    let _suspending = SUSPENDING.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: as `frames_of`: nothing between suspend and resume allocates or locks.
     unsafe {
         if SuspendThread(handle) == u32::MAX {
@@ -600,9 +636,10 @@ pub fn stall_sample_on_schedule() {
     let Ok(spec) = std::env::var("LARP_STALL_SAMPLE") else {
         return;
     };
-    let v: Vec<f64> = spec.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-    let threshold_us = (v.first().copied().unwrap_or(120.0) * 1000.0) as u64;
-    let every = std::time::Duration::from_micros((v.get(1).copied().unwrap_or(2.0) * 1000.0) as u64);
+    let v = sample_numbers(&spec);
+    let n = |i: usize, default: f64| v.get(i).copied().flatten().unwrap_or(default);
+    let threshold_us = (n(0, 120.0) * 1000.0) as u64;
+    let every = interval_ms(n(1, 2.0));
     let _ = std::thread::Builder::new().name("larp stall sampler".into()).spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(20));
         stall_sampler(threshold_us, every);
