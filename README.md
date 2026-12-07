@@ -21,10 +21,16 @@ afiliado ni respaldado por el desarrollador ni el editor del juego.
 > Descarga solo desde este repositorio. Hay copias con nombres parecidos de runners de GTA VI que han traído
 > mineros y malware: no ejecutes builds de terceros que digan ser este.
 
-## Qué cambia frente a Larp v1.1.8
+## Cambios frente a Larp 1.1.8
 
 Todo medido en el mismo PC (RTX 3080 10 GB, Ryzen 9 5900X, 32 GB, 1080p, DLSS calidad, MVFG 3x), en la misma
 escena (la casa del inicio). Los fps son los del fotograma real del juego, sin contar los generados.
+
+**fps, con honestidad:** los arreglos de fidelidad y estabilidad no tienen pérdida medible (~21–24 fps con y sin
+generación de fotogramas, dentro del ruido de ±1–2 fps). El juego va limitado por la GPU (~35 ms de GPU en
+~45 ms por fotograma), así que quitar trabajo de la CPU o del driver no sube los fps por sí solo.
+
+### Rendimiento y tirones
 
 | Cambio | Efecto medido |
 |---|---|
@@ -35,6 +41,28 @@ escena (la casa del inicio). Los fps son los del fotograma real del juego, sin c
 | `LARP_PREMAKE_MIP_TEXTURES` (activo): texturas de mips hechas por adelantado en un hilo propio | Menos saltos de `texture_send` |
 | `LARP_PRESENT_QUEUE=1`: cola de presentación propia y doble juego de imágenes para el generador de fotogramas | Imagen más estable con MVFG |
 | `LARP_HEAP_SPARES` (activo): un montón de memoria de subida vacío se libera tras 5 s sin uso, no al instante | Montones de 128 MB creados por el driver: 127–157 → 10–25 cada 30 s. Los fps no cambian de forma medible |
+| `LARP_RESOURCE_POOL` (**apagado** por defecto): reutiliza las copias en la tarjeta de los «buffer objects» del juego en vez de crearlas y destruirlas | Reutiliza el 75–90 %; tiempo de creación en el driver 0,55–1,3 → 0,14–0,69 s cada 30 s. Sin ganancia de fps demostrable (A/B con y sin generación de fotogramas), por eso queda apagado |
+
+### Fidelidad (arreglos portados de Larp upstream)
+
+| Cambio | Efecto |
+|---|---|
+| Sombras de luces locales como en consola en tarjetas de 32 carriles ([larpcity/larp@a813d79](https://github.com/larpcity/larp/commit/a813d790490fde9cd384376fd92dccf3abd5dd4d)) | Sin los bloques de 16×16 píxeles en las sombras locales (NVIDIA) |
+| Formas wave32 exactas para 9 pases de reflejos, sondas y sombras ([larpcity/larp@3782be1](https://github.com/larpcity/larp/commit/3782be1c21e4f02f2048c3287594381c0a71ef5e), PR #1691) | Sin los reflejos e iluminación «cuadrados» en NVIDIA |
+| Orden fijo de los samplers estáticos en NVIDIA ([larpcity/larp@3a4c0c7](https://github.com/larpcity/larp/commit/3a4c0c7829b8d07d7fb9cdcdf45763f685686468), #1858) | Sin sombras del sol cuadradas al volver a arrancar con la caché de pipelines |
+| HDR10 con resolución propia ([larpcity/larp@0271a2a](https://github.com/larpcity/larp/commit/0271a2a76b244bcfa385109c499373a5ccdaa9a7), #1146) | Con `LARP_HDR=1` y otra resolución, el HDR se activa en vez de verse lavado |
+| Caché acotada para el arreglo de reflejos | De 19.069 shaders, solo cambian 12 (comprobado traduciéndolos todos con el traductor de antes y de después): solo esos se retraducen. Sin esto, la primera partida tras actualizar se quedaba ~5 h en el menú. Medido: menú en ~2 min y mundo en 35 s con la caché existente |
+
+### Estabilidad
+
+| Cambio | Efecto |
+|---|---|
+| Generación de fotogramas: una espera vencida (más de 2 s) ya no se toma como si la GPU hubiese terminado | Al apagarla o al cambiar el tamaño no se liberan recursos que la tarjeta aún usa |
+| Generación de fotogramas: una lista enviada cuyo `Signal` falla cuenta como enviada | No se reutiliza ni se libera lo que la tarjeta podría seguir leyendo |
+| Generación de fotogramas: una imagen atrasada espera solo la generación de su propio juego de imágenes | No espera la del fotograma siguiente |
+| Texturas de mips hechas por adelantado: cola acotada (64 lotes) y sin repetidas | Sin crecimiento sin límite en ráfagas de texturas nuevas; si se llena, se crean como antes (misma calidad) |
+
+Prueba de estabilidad: 15 min en el mundo apagando y encendiendo la generación de fotogramas 4 veces, sin cierres.
 
 Herramientas nuevas para medir: `LARP_SETTINGS_LIVE=<archivo>` (cambiar opciones con el juego abierto, para A/B en
 una sola partida), `LARP_SLOW_SUBMIT_MS`, `LARP_CPU_SAMPLE` y `LARP_STALL_SAMPLE` (muestreo de hilos en cada tirón).
@@ -59,7 +87,9 @@ cargo build --release -p larp
 ## Créditos y licencia
 
 Todo el mérito del runner es de los autores de VIctory, Larp y el fork CNF y de quienes enviaron los PRs integrados;
-la historia de git conserva su autoría. Este fork solo añade los cambios de la tabla.
+la historia de git conserva su autoría. Los arreglos de fidelidad portados son de sus autores en
+[larpcity/larp](https://github.com/larpcity/larp) (enlazados arriba, con su commit). Este fork solo añade los cambios
+de las tablas.
 
 Licencia **GPL-3.0-or-later**, la misma de Larp: ver [LICENSE](LICENSE). Puedes usar, modificar y redistribuir este
 código bajo esa licencia, publicando también tu código fuente.
