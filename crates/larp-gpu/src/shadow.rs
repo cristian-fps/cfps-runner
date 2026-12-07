@@ -1361,6 +1361,9 @@ impl Drop for Shadow {
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            // Its buffer kept for a later copy of the same length (`LARP_RESOURCE_POOL`;
+            // released there if off), used again once the submissions running now finish.
+            crate::respool::give(self.len, self.buffer.clone());
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -2065,7 +2068,12 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // One let go by an earlier copy of the same length, if kept (`LARP_RESOURCE_POOL`):
+        // its first upload writes all of `[0, len)` as a new one's would.
+        let buffer = match crate::respool::take(len) {
+            Some(buffer) => buffer,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };

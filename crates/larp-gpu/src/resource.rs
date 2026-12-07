@@ -2242,7 +2242,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let texture = {
+            let _made = crate::made::timed("texture placed in a heap (made)", 0);
+            crate::texheap::texture(host, (&raw const d).cast(), state)?
+        };
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -2311,6 +2314,7 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+        let _made = crate::made::timed("committed texture", 0);
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.

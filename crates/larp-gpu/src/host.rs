@@ -1156,6 +1156,15 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    let began = std::time::Instant::now();
+    let mut n = 0usize;
+    bury_counted(finished, &mut n);
+    if n != 0 {
+        crate::made::buried(n, began.elapsed());
+    }
+}
+
+fn bury_counted(finished: u64, n: &mut usize) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1168,6 +1177,7 @@ fn bury(finished: u64) {
             done
         }
     };
+    *n += done.len();
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1206,6 +1216,7 @@ fn bury(finished: u64) {
         }
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
+    *n += release_done.len();
     drop(release_done);
 }
 
@@ -12955,7 +12966,7 @@ impl Host {
             note_buffer("read-back", &buffer, size);
             return Some(buffer);
         }
-        crate::made::at("read-back buffer", size);
+        let _made = crate::made::timed("read-back buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -13020,7 +13031,7 @@ impl Host {
                 return Some((buffer, data.cast()));
             }
         }
-        crate::made::at("upload buffer", size);
+        let _made = crate::made::timed("upload buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -14376,7 +14387,7 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        crate::made::at("shared buffer", size);
+        let _made = crate::made::timed("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -14500,6 +14511,7 @@ impl Host {
                 None
             }
         }))?;
+        let _made = crate::made::timed("card-mapped buffer (made)", size);
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -14577,7 +14589,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
+        let _made = crate::made::timed("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -14649,7 +14661,7 @@ impl Host {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
-                crate::made::at("card buffer", size);
+                let _made = crate::made::timed("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -14688,7 +14700,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
+        let _made = crate::made::timed("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {

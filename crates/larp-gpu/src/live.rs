@@ -56,7 +56,12 @@ pub(crate) static PREMAKE_MIP_TEXTURES: Switch = Switch::new("LARP_PREMAKE_MIP_T
 /// making one again.
 pub(crate) static HEAP_SPARES: Switch = Switch::new("LARP_HEAP_SPARES", true);
 
-static ALL: [&Switch; 4] = [&PREMAKE_COPIES, &MIRROR_DEDUP, &PREMAKE_MIP_TEXTURES, &HEAP_SPARES];
+/// `LARP_RESOURCE_POOL` (off): `crate::respool`. A committed buffer let go after its
+/// submissions waits in a pool by description, and a later asking for the same takes it
+/// instead of having the driver make one.
+pub(crate) static RESOURCE_POOL: Switch = Switch::new("LARP_RESOURCE_POOL", false);
+
+static ALL: [&Switch; 5] = [&PREMAKE_COPIES, &MIRROR_DEDUP, &PREMAKE_MIP_TEXTURES, &HEAP_SPARES, &RESOURCE_POOL];
 
 /// Sets the switch of variable `var` to `value` as the environment would;
 /// false if no switch reads `var`.
