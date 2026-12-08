@@ -65,6 +65,37 @@ generación de fotogramas, dentro del ruido de ±1–2 fps). El juego va limitad
 
 Prueba de estabilidad: 15 min en el mundo apagando y encendiendo la generación de fotogramas 4 veces, sin cierres.
 
+### Ajustes del juego (F10) para una tarjeta de 10 GB
+
+Medido arrancando el juego ya con cada configuración (no solo cambiándola en vivo: en vivo la VRAM sube menos y
+engaña), con la cámara girando en la casa del inicio. La VRAM es lo que manda en una 3080 de 10 GB: por encima de
+~9,3 GB el juego cae a 3–15 fps.
+
+| Configuración | VRAM | fps reales | Resultado |
+|---|---|---|---|
+| DLSS calidad, MVFG 3x, luz/GI/reflejos/sombras en alto, resto en medio | 8,4–8,5 GB | 21,7–23,5 | bien |
+| Lo anterior + partículas, teselado, pelaje, POM, sombras alfa y de hierba y árboles en **alto** | 8,55 GB | 21,2–21,4 | **recomendada** |
+| … + luz, GI, reflejos, SSS, BVH y ciclo horario en **ultra** | 8,8 GB | 18–20 | cuesta ~2 fps |
+| … + sombras del sol, locales y suaves en **ultra** | 9,8 GB | ~15 | no cabe |
+| Todo en ultra (agua, volumétricos, coches HD 8…) | 9,9 GB | ~3 | no cabe |
+
+El espejo y el streaming de texturas se quedan en medio: en alto suben la VRAM al arrancar. Bajar ajustes no sube
+los fps de forma apreciable (la GPU no va limitada por la calidad); solo el modo de DLSS los mueve.
+
+### Comparación con Xbox Series X
+
+| | Xbox Series X (consola) | Este fork en RTX 3080 + Ryzen 9 5900X |
+|---|---|---|
+| Resolución interna | ~1440p | 720p (1080p con DLSS calidad) |
+| Fotogramas reales | 30 fps la mayor parte del tiempo; ~20–22 en escenas muy cargadas | 21–23 fps en la casa del inicio |
+| Imágenes en pantalla | 30 (VRR a 120 Hz suaviza las caídas) | ~65 con MVFG 3x (la latencia sigue siendo la de un fotograma real) |
+| Estabilidad | — | Sin cierres en 45 min; cambiar ajustes en partida ya no hunde los fps |
+
+Con honestidad: hoy la consola sigue por delante en fotogramas reales y en resolución; el PC ofrece más imágenes
+por segundo gracias a la generación de fotogramas. Datos de la consola según los resúmenes publicados del análisis
+de Digital Foundry (p. ej. [PlayDay](https://playday.one/2026/11/25/gta-6-on-xbox-series-x-holds-30fps-better-than-ps5-says-digital-foundry/),
+[GGRecon](https://www.ggrecon.com/articles/gta-6-resolution-every-console/)); no son mediciones propias.
+
 ### Resistencia: 45 min en el mundo, sin generación de fotogramas
 
 Build de `74374a5`, 1080p, DLSS calidad, generación de fotogramas apagada, cámara girando sin parar en la casa del
