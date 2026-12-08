@@ -45,6 +45,19 @@
 //! reservation the title freed is dropped here and its heap goes with the
 //! last resource in it.
 //!
+//! **A reservation given back** (a frame reset: the title frees the pool
+//! and reserves the next, [`given_back`]): its heaps are evicted from the
+//! card's memory a few frames later, once no list may still use them
+//! ([`evict_old`]). The title has destroyed its objects there by then, but
+//! a host copy placed in a heap can outlive its object (a view slot the
+//! title has not rewritten keeps the resource it shows), and one such copy
+//! held the whole heap: some 600 MB of the card's memory a reset, until the
+//! second or third reset passed the card's budget and every frame took
+//! 300 ms. Evicted, the heap stays alive for whatever still holds it but no
+//! longer takes the card's memory; nothing the title draws reads it any
+//! more (on the console those pages belong to the next pool).
+//! `LARP_ALIAS_EVICT=0` keeps them resident.
+//!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
@@ -132,7 +145,11 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+/// Heaps of reservations given back evicted ([`evict_old`]), and their
+/// bytes.
+const EVICTED: usize = 8;
+const EVICTED_BYTES: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -182,6 +199,103 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
+}
+
+/// Frames between a reservation given back and the eviction of its heaps:
+/// lists recorded before the title freed the pool are submitted by then,
+/// and the eviction then waits for every submission running
+/// (`crate::host::retire`).
+const EVICT_AFTER_FRAMES: u64 = 30;
+
+/// Heaps of reservations given back, with the frame they were given back
+/// at, waiting for [`evict_old`].
+static OLD: Mutex<Vec<(u64, OldHeap)>> = Mutex::new(Vec::new());
+struct OldHeap(ID3D12Heap);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for OldHeap {}
+
+/// Whether heaps of reservations given back are evicted (module comment):
+/// on unless `LARP_ALIAS_EVICT=0`.
+fn evict_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_EVICT").map_or(true, |v| v != "0"));
+    *ON
+}
+
+/// The title gave back the pool's reservations `ranges` whole
+/// (`crate::regions`, a frame reset): their layouts go, and their heaps
+/// wait to be evicted ([`evict_old`]). Takes [`STATE`] with no lock of
+/// `crate::regions`' held.
+pub(crate) fn given_back(ranges: &[(usize, usize)]) {
+    let heaps: Vec<ID3D12Heap> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let mut heaps = Vec::new();
+        s.layouts.retain(|l| {
+            let gone = ranges.contains(&l.range);
+            if gone {
+                heaps.extend(l.heaps.iter().cloned());
+            }
+            !gone
+        });
+        s.refused.retain(|r| !ranges.contains(&(r.0, r.1)));
+        heaps
+    };
+    if heaps.is_empty() || !evict_on() {
+        return;
+    }
+    let frame = crate::frame::current();
+    OLD.lock().unwrap_or_else(|e| e.into_inner()).extend(heaps.into_iter().map(|h| (frame, OldHeap(h))));
+}
+
+/// Before a submission starts (`crate::host`'s sweep): the heaps given
+/// back [`EVICT_AFTER_FRAMES`] frames ago or more are evicted once every
+/// submission running now has finished.
+pub(crate) fn evict_old() {
+    let due: Vec<OldHeap> = {
+        let mut old = OLD.lock().unwrap_or_else(|e| e.into_inner());
+        if old.is_empty() {
+            return;
+        }
+        let now = crate::frame::current();
+        let (due, wait): (Vec<_>, Vec<_>) = old.drain(..).partition(|(at, _)| now >= at + EVICT_AFTER_FRAMES);
+        *old = wait;
+        due.into_iter().map(|(_, h)| h).collect()
+    };
+    for heap in due {
+        crate::host::retire(Evict(heap));
+    }
+}
+
+/// Evicts its heap when dropped ([`evict_old`]), then lets go of it.
+struct Evict(OldHeap);
+
+impl Drop for Evict {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+        use windows::core::Interface;
+        let heap = &self.0.0;
+        let Some(host) = crate::host::host() else { return };
+        // SAFETY: a plain query of a live heap.
+        let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+        let made = heap
+            .cast::<ID3D12Pageable>()
+            // SAFETY: a live heap of this device; what is placed in it is
+            // read by no list now (`evict_old`).
+            .and_then(|p| unsafe { host.device.Evict(&[Some(p)]) });
+        match made {
+            Ok(()) => {
+                COUNT[EVICTED].fetch_add(1, Relaxed);
+                COUNT[EVICTED_BYTES].fetch_add(bytes, Relaxed);
+                tracing::info!(
+                    "alias pool: a heap of a reservation the title gave back ({} MB) evicted from the card's memory \
+                     (LARP_ALIAS_EVICT=0 keeps it)",
+                    bytes >> 20
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, bytes, "alias pool: a heap of a reservation given back could not be evicted"),
+        }
+    }
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it.

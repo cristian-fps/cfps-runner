@@ -776,6 +776,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
+    // Pool reservations given back whole: their host heaps are let go of
+    // below, with the reservations' lock released (`crate::poolheap` takes
+    // its own lock first, then this one).
+    let mut given_back: Vec<(usize, usize)> = Vec::new();
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let end = base + len;
     if (kind, flags, protect) == POOL {
@@ -787,6 +791,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             // ranges of an earlier one are free addresses by now.
             let gone: Vec<(usize, usize)> =
                 owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
+            given_back.extend_from_slice(&gone);
             for (b, e) in gone {
                 owned.remove(&b);
                 tracing::debug!(
@@ -822,6 +827,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         }
     }
     ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    drop(owned);
+    if !given_back.is_empty() {
+        crate::poolheap::given_back(&given_back);
+    }
 }
 
 /// The title reserved `[base, base + len)` with these arguments of

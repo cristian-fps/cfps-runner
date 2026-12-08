@@ -805,6 +805,8 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    // Heaps of alias pool reservations the title gave back (a frame reset).
+    crate::poolheap::evict_old();
 }
 
 /// The number of the last submission finished (waited for, or landed).
