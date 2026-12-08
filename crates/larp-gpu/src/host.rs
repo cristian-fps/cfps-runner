@@ -2127,6 +2127,36 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// The graphics card the runner would pick first (high performance, not software), read
+/// without making a device: for the PC identifier in the log and the first-start settings.
+pub struct PcAdapter {
+    pub name: String,
+    pub vendor: u32,
+    pub vram_mb: u64,
+}
+
+pub fn pc_adapter() -> Option<PcAdapter> {
+    // SAFETY: plain DXGI enumeration; the descriptors are value fields.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let mut idx = 0u32;
+    while let Ok(adapter) =
+        unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+    {
+        idx += 1;
+        let Ok(d) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            continue;
+        }
+        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        return Some(PcAdapter {
+            name: String::from_utf16_lossy(&d.Description[..end]).trim().to_owned(),
+            vendor: d.VendorId,
+            vram_mb: (d.DedicatedVideoMemory >> 20) as u64,
+        });
+    }
+    None
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the

@@ -82,6 +82,26 @@ engaña), con la cámara girando en la casa del inicio. La VRAM es lo que manda 
 El espejo y el streaming de texturas se quedan en medio: en alto suben la VRAM al arrancar. Bajar ajustes no sube
 los fps de forma apreciable (la GPU no va limitada por la calidad); solo el modo de DLSS los mueve.
 
+### Identificador del PC y ajustes rápidos en el primer inicio
+
+Cada arranque escribe en el registro una línea con el tipo de PC, para que cualquier informe diga en qué se midió:
+
+```
+pc             nvidia-rtx-10gb: NVIDIA GeForce RTX 3080, 10051 MB VRAM; AMD Ryzen 9 5900X 12-Core Processor; 32 GB RAM
+```
+
+En el **primer inicio** (cuando aún no existe `settings.ini`), el runner escribe los ajustes medidos para ese tipo
+de tarjeta en lugar de los del juego por defecto:
+
+| Tipo de PC | Ajustes del primer inicio |
+|---|---|
+| NVIDIA RTX con 10 GB o más | La configuración recomendada de arriba (DLSS calidad, MVFG 3x, Reflex boost, calidad en alto, espejo y streaming de texturas en medio) |
+| NVIDIA RTX con 8 GB | Solo DLSS calidad (sin generación de fotogramas, que cuesta ~1 GB de VRAM). No medido |
+| Resto (AMD, Intel, GTX…) | Los del juego, sin cambios: no hay perfil medido |
+
+Después todo se cambia como siempre con F10. `LARP_NO_FIRST_START_TUNE=1` deja los valores del juego. Si tienes
+otro tipo de PC y mides tus ajustes, tu informe sirve para añadir su perfil.
+
 ### Comparación con Xbox Series X
 
 | | Xbox Series X (consola) | Este fork en RTX 3080 + Ryzen 9 5900X |
