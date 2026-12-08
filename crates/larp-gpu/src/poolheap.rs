@@ -202,14 +202,21 @@ pub(crate) fn refused() {
 }
 
 /// Frames between a reservation given back and the eviction of its heaps:
-/// lists recorded before the title freed the pool are submitted by then,
-/// and the eviction then waits for every submission running
-/// (`crate::host::retire`).
+/// lists recorded before the title freed the pool are submitted by then.
+/// The eviction then waits, besides, for the submission about to start
+/// when that many frames have passed, and every one before it, to finish
+/// ([`evict_old`]).
 const EVICT_AFTER_FRAMES: u64 = 30;
 
-/// Heaps of reservations given back, with the frame they were given back
-/// at, waiting for [`evict_old`].
-static OLD: Mutex<Vec<(u64, OldHeap)>> = Mutex::new(Vec::new());
+/// A heap of a reservation given back waiting for [`evict_old`]: the frame
+/// it was given back at, and once [`EVICT_AFTER_FRAMES`] have passed the
+/// submission that must have finished first.
+struct Old {
+    frame: u64,
+    after: Option<u64>,
+    heap: OldHeap,
+}
+static OLD: Mutex<Vec<Old>> = Mutex::new(Vec::new());
 struct OldHeap(ID3D12Heap);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for OldHeap {}
@@ -245,12 +252,17 @@ pub(crate) fn given_back(ranges: &[(usize, usize)]) {
         return;
     }
     let frame = crate::frame::current();
-    OLD.lock().unwrap_or_else(|e| e.into_inner()).extend(heaps.into_iter().map(|h| (frame, OldHeap(h))));
+    OLD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(heaps.into_iter().map(|h| Old { frame, after: None, heap: OldHeap(h) }));
 }
 
-/// Before a submission starts (`crate::host`'s sweep): the heaps given
-/// back [`EVICT_AFTER_FRAMES`] frames ago or more are evicted once every
-/// submission running now has finished.
+/// Before a submission starts (`crate::host`'s sweep, run before that
+/// submission counts as started): a heap given back
+/// [`EVICT_AFTER_FRAMES`] frames ago or more waits for the submission about
+/// to start (the next number) to finish, and is evicted at the first sweep
+/// after it has: that submission, and every one started before it, may
+/// hold lists recorded before the title freed the pool.
 pub(crate) fn evict_old() {
     let due: Vec<OldHeap> = {
         let mut old = OLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -258,12 +270,18 @@ pub(crate) fn evict_old() {
             return;
         }
         let now = crate::frame::current();
-        let (due, wait): (Vec<_>, Vec<_>) = old.drain(..).partition(|(at, _)| now >= at + EVICT_AFTER_FRAMES);
+        let (started, finished) = crate::host::submissions();
+        for o in old.iter_mut() {
+            if o.after.is_none() && now >= o.frame + EVICT_AFTER_FRAMES {
+                o.after = Some(started + 1);
+            }
+        }
+        let (due, wait): (Vec<_>, Vec<_>) = old.drain(..).partition(|o| o.after.is_some_and(|n| finished >= n));
         *old = wait;
-        due.into_iter().map(|(_, h)| h).collect()
+        due.into_iter().map(|o| o.heap).collect()
     };
     for heap in due {
-        crate::host::retire(Evict(heap));
+        drop(Evict(heap));
     }
 }
 
