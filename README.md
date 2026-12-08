@@ -61,6 +61,7 @@ generación de fotogramas, dentro del ruido de ±1–2 fps). El juego va limitad
 | Generación de fotogramas: una lista enviada cuyo `Signal` falla cuenta como enviada | No se reutiliza ni se libera lo que la tarjeta podría seguir leyendo |
 | Generación de fotogramas: una imagen atrasada espera solo la generación de su propio juego de imágenes | No espera la del fotograma siguiente |
 | Texturas de mips hechas por adelantado: cola acotada (64 lotes) y sin repetidas | Sin crecimiento sin límite en ráfagas de texturas nuevas; si se llena, se crean como antes (misma calidad) |
+| Cambiar ajustes en partida: la memoria del grupo de alias que el juego suelta en cada reinicio de fotogramas se saca de la VRAM (`Evict`) unos fotogramas después | Antes, cada cambio de DLSS, GI, reflejos o sombras dejaba ~630 MB ocupados; al 2.º o 3.º cambio la 3080 se quedaba sin VRAM y caía a ~3 fps (o se cerraba). Ahora, en 20 min con generación de fotogramas 3x y 6 cambios (DLSS, GI, reflejos): 21–25 fps reales, VRAM estable en ~8,5 GB y sin cierres. `LARP_ALIAS_EVICT=0` lo desactiva |
 
 Prueba de estabilidad: 15 min en el mundo apagando y encendiendo la generación de fotogramas 4 veces, sin cierres.
 
